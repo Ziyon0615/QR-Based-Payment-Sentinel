@@ -96,7 +96,7 @@ if (!userColumns.some((column) => column.name === "google_subject")) {
 }
 if (!userColumns.some((column) => column.name === "email_verified_at")) {
   db.exec("ALTER TABLE users ADD COLUMN email_verified_at TEXT");
-  db.prepare("UPDATE users SET email_verified_at = created_at WHERE role = 'admin' OR google_subject IS NOT NULL").run();
+  db.prepare("UPDATE users SET email_verified_at = created_at WHERE email_verified_at IS NULL").run();
 }
 if (!userColumns.some((column) => column.name === "account_status")) {
   db.exec("ALTER TABLE users ADD COLUMN account_status TEXT NOT NULL DEFAULT 'active'");

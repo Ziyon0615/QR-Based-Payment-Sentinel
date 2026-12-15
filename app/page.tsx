@@ -33,6 +33,7 @@ type Scan = {
   source: string; expectedLabel?: string | null; indicators: Indicator[];
   observables: { urls: string[]; domains: string[]; ips: string[] };
   redirectChain: { url: string; status: number; domain: string }[];
+  threatReport?: { required: boolean; emailSent: boolean; emailStatus?: string; queuedIndicators: string[] };
   paymentContext?: { format: string; validStructure: boolean; validCrc: boolean; missingFields?: string[]; merchantName?: string | null; merchantCity?: string | null; amount?: string | null; currencyCode?: string | null; countryCode?: string | null; pointOfInitiation?: string } | null;
 };
 type Stats = {
@@ -44,8 +45,8 @@ type Stats = {
   };
 };
 type Ioc = { id: string; indicator: string; indicator_type: string; severity: string; confidence: number; source: string; active: boolean | number; contributor_username?: string | null };
-type User = { id: string; username: string; email?: string | null; role: string; createdAt: string };
-type UserSummary = User & { scanCount: number; safeCount: number; riskyCount: number; lastScanAt?: string | null; lastActivityAt?: string | null };
+type User = { id: string; username: string; email?: string | null; role: string; emailVerified?: boolean; createdAt: string };
+type UserSummary = User & { accountStatus: "active" | "deactivated" | "archived"; statusUpdatedAt?: string | null; scanCount: number; safeCount: number; riskyCount: number; lastScanAt?: string | null; lastActivityAt?: string | null };
 type Activity = { id: string; userId?: string | null; username: string; role: string; action: string; detail: Record<string, string | number>; createdAt: string };
 
 const emptyStats: Stats = {
@@ -67,6 +68,7 @@ export default function Home() {
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [authForm, setAuthForm] = useState({ username: "", email: "", password: "", confirmPassword: "" });
   const [authMessage, setAuthMessage] = useState("");
+  const [pendingVerificationEmail, setPendingVerificationEmail] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [online, setOnline] = useState(false);
   const [payload, setPayload] = useState("");
@@ -124,11 +126,33 @@ export default function Home() {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void apiFetch("/api/auth/me").then(async (response) => {
-        if (!response.ok) { setAuthStatus("guest"); return; }
-        const body = await response.json();
-        setUser(body.user); setAuthStatus("authenticated");
-      }).catch(() => setAuthStatus("guest"));
+      void (async () => {
+        const verificationToken = new URLSearchParams(window.location.search).get("verify");
+        if (verificationToken) {
+          try {
+            const response = await apiFetch("/api/auth/verify", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ token: verificationToken }),
+            });
+            const body = await response.json();
+            window.history.replaceState({}, "", window.location.pathname);
+            if (!response.ok) throw new Error(body.error || "Email verification failed.");
+            setUser(body.user); setAuthStatus("authenticated"); setView("dashboard");
+            return;
+          } catch (error) {
+            setAuthMessage(error instanceof Error ? error.message : "Email verification failed.");
+            setAuthStatus("guest");
+            return;
+          }
+        }
+        try {
+          const response = await apiFetch("/api/auth/me");
+          if (!response.ok) { setAuthStatus("guest"); return; }
+          const body = await response.json();
+          setUser(body.user); setAuthStatus("authenticated");
+        } catch { setAuthStatus("guest"); }
+      })();
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
@@ -156,7 +180,14 @@ export default function Home() {
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || "The analysis could not be completed.");
-      setResult(body); setPayload(value.trim()); setOnline(true); await refresh();
+      setResult(body); setPayload(value.trim()); setOnline(true);
+      if (body.threatReport?.required) {
+        const queued = body.threatReport.queuedIndicators?.length || 0;
+        setMessage(body.threatReport.emailSent
+          ? `Security alert emailed and ${queued} indicator${queued === 1 ? "" : "s"} queued for administrator review.`
+          : `${queued} indicator${queued === 1 ? "" : "s"} queued for administrator review. Alert email was not sent; ask an administrator to check the alert settings.`);
+      }
+      await refresh();
     } catch (error) { setMessage(error instanceof Error ? error.message : "The local analysis service is unavailable."); }
     finally { setBusy(false); }
   }
@@ -412,9 +443,37 @@ export default function Home() {
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || "Authentication failed.");
+      if (body.verificationRequired) {
+        setPendingVerificationEmail(body.email || authForm.email.trim());
+        setAuthMode("login");
+        setAuthMessage(body.emailSent
+          ? `We sent a verification link to ${body.email}. Open it before signing in.`
+          : `Your account is pending verification, but email delivery is not configured. Ask the administrator to configure the email provider, then resend the link.`);
+        setAuthForm({ username: "", email: body.email || authForm.email, password: "", confirmPassword: "" });
+        return;
+      }
       setUser(body.user); setAuthStatus("authenticated"); setView("dashboard");
+      setPendingVerificationEmail("");
       setAuthForm({ username: "", email: "", password: "", confirmPassword: "" });
     } catch (error) { setAuthMessage(error instanceof Error ? error.message : "Authentication failed."); }
+    finally { setAuthBusy(false); }
+  }
+
+  async function resendVerification() {
+    const email = pendingVerificationEmail || authForm.email.trim();
+    if (!email) { setAuthMessage("Enter your registered email address first."); return; }
+    setAuthBusy(true); setAuthMessage("");
+    try {
+      const response = await apiFetch("/api/auth/resend-verification", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "Verification email could not be requested.");
+      setPendingVerificationEmail(email);
+      setAuthMessage(body.deliveryConfigured
+        ? `If ${email} belongs to an unverified account, a new verification link has been sent.`
+        : "The request was accepted, but email delivery is not configured. Ask the administrator to configure the email provider.");
+    } catch (error) { setAuthMessage(error instanceof Error ? error.message : "Verification email could not be requested."); }
     finally { setAuthBusy(false); }
   }
 
@@ -439,7 +498,7 @@ export default function Home() {
   }
 
   if (authStatus === "loading") return <AuthLoading />;
-  if (authStatus === "guest") return <AuthScreen mode={authMode} form={authForm} message={authMessage} busy={authBusy} onModeChange={(mode) => { setAuthMode(mode); setAuthMessage(""); }} onFormChange={setAuthForm} onSubmit={submitAuthentication} onGoogleCredential={submitGoogleAuthentication} onGoogleError={setAuthMessage} />;
+  if (authStatus === "guest") return <AuthScreen mode={authMode} form={authForm} message={authMessage} pendingVerificationEmail={pendingVerificationEmail} busy={authBusy} onModeChange={(mode) => { setAuthMode(mode); setAuthMessage(""); }} onFormChange={setAuthForm} onSubmit={submitAuthentication} onResendVerification={resendVerification} onGoogleCredential={submitGoogleAuthentication} onGoogleError={setAuthMessage} />;
   const visibleNavItems = navItems;
   const activeIocs = iocs.filter((ioc) => Boolean(ioc.active));
   const pendingIocs = iocs.filter((ioc) => !ioc.active);
@@ -452,7 +511,7 @@ export default function Home() {
         <div className="account-area"><div className={`service-state ${online ? "online" : "offline"}`}><span />{online ? "Protection active" : "API offline"}</div><button className="account-button" onClick={logout} title="Sign out"><span>{user?.username.slice(0, 1).toUpperCase()}</span><div><strong>{user?.username}</strong><small>{user?.role}</small></div><b>↪</b></button></div>
       </header>
 
-      {view === "dashboard" && <Dashboard user={user!} stats={stats} history={history} users={users} activity={activity} selectedUserId={selectedUserId} onSelectUser={showUserActivity} onOpenScanner={() => setView("scan")} onOpenHistory={() => setView("history")} onOpenScan={(scan) => { setResult(scan); setView("scan"); }} />}
+      {view === "dashboard" && <Dashboard user={user!} stats={stats} history={history} users={users} activity={activity} selectedUserId={selectedUserId} onSelectUser={showUserActivity} onUsersChanged={refresh} onOpenScanner={() => setView("scan")} onOpenHistory={() => setView("history")} onOpenScan={(scan) => { setResult(scan); setView("scan"); }} />}
 
       {view === "scan" && <div className="page scanner-page">
         <section className="intro-row"><div><p className="eyebrow">SCAN-TIME PAYMENT DEFENSE</p><h1>Know what’s behind<br />the code <em>before</em> you pay.</h1><p className="lead">Decode, inspect, and risk-score QR payment payloads without opening their destination.</p></div><div className="privacy-note"><span className="lock-dot">◆</span><div><strong>Privacy-first analysis</strong><small>No credentials. No payments. Suspicious links stay closed.</small></div></div></section>
@@ -520,6 +579,9 @@ export default function Home() {
 }
 
 const activityLabels: Record<string, string> = {
+  registration_pending: "Registered and is awaiting email verification",
+  verification_resent: "Requested another verification email",
+  email_verified: "Verified an email address",
   account_created: "Created an account",
   signed_in: "Signed in",
   signed_out: "Signed out",
@@ -530,9 +592,16 @@ const activityLabels: Record<string, string> = {
   indicator_approved: "Approved a threat indicator",
   indicator_rejected: "Rejected a threat indicator",
   indicator_deleted: "Deleted a threat indicator",
+  threat_report_queued: "Queued a risky QR report",
+  alert_email_updated: "Updated the threat-alert recipient",
+  user_activated: "Activated a user account",
+  user_deactivated: "Deactivated a user account",
+  user_archived: "Archived a user account",
+  user_restored: "Restored a user account",
+  user_deleted: "Deleted a user account",
 };
 
-function Dashboard({ user, stats, history, users, activity, selectedUserId, onSelectUser, onOpenScanner, onOpenHistory, onOpenScan }: {
+function Dashboard({ user, stats, history, users, activity, selectedUserId, onSelectUser, onUsersChanged, onOpenScanner, onOpenHistory, onOpenScan }: {
   user: User;
   stats: Stats;
   history: Scan[];
@@ -540,6 +609,7 @@ function Dashboard({ user, stats, history, users, activity, selectedUserId, onSe
   activity: Activity[];
   selectedUserId: string | null;
   onSelectUser: (userId: string | null) => void;
+  onUsersChanged: () => Promise<void>;
   onOpenScanner: () => void;
   onOpenHistory: () => void;
   onOpenScan: (scan: Scan) => void;
@@ -563,11 +633,139 @@ function Dashboard({ user, stats, history, users, activity, selectedUserId, onSe
       <section className="panel volume-panel"><div className="panel-title"><div><p className="eyebrow">7-DAY ANALYTICS</p><h2>Scan volume</h2></div><strong>{admin?.scansLast7Days || 0} total</strong></div><div className="volume-chart">{admin?.dailyScans.map((item) => <div key={item.day}><span><i style={{ height: `${Math.max(6, (item.total / maxDaily) * 100)}%` }} /></span><b>{item.total}</b><small>{new Date(`${item.day}T00:00:00`).toLocaleDateString(undefined, { weekday: "short" })}</small></div>)}</div></section>
       <section className="panel top-users-panel"><div className="panel-title"><div><p className="eyebrow">USER ANALYTICS</p><h2>Top scanners</h2></div><strong>{admin?.averageScansPerUser || 0} avg/user</strong></div><div className="top-users-list">{admin?.topUsers.map((item, index) => <button key={item.id} onClick={() => onSelectUser(item.id)}><span>{index + 1}</span><div><strong>{item.username}</strong><small>{item.total} scan{item.total === 1 ? "" : "s"}</small></div><i style={{ width: percentage(item.total, Math.max(1, stats.total)) }} /></button>)}{!admin?.topUsers.length && <p>No user scans yet.</p>}</div></section>
     </div>}
+    {isAdmin && <AlertSettingsPanel />}
     <div className={`activity-dashboard ${isAdmin ? "admin" : "user"}`}>
-      {isAdmin && <section className="panel user-directory"><div className="panel-title"><div><p className="eyebrow">USER DIRECTORY</p><h2>All accounts</h2></div><span>{users.length} accounts</span></div><div className="user-table"><div className="user-table-head"><span>User</span><span>Scans</span><span>Safe</span><span>Risky</span><span>Last activity</span><span /></div>{users.map((item) => <div className={selectedUserId === item.id ? "selected" : ""} key={item.id}><span className="user-identity"><b>{item.username.slice(0, 1).toUpperCase()}</b><span><strong>{item.username}</strong><small>{item.email || item.role}</small></span></span><span>{item.scanCount}</span><span>{item.safeCount}</span><span>{item.riskyCount}</span><span>{item.lastActivityAt ? new Date(item.lastActivityAt).toLocaleString() : "No activity"}</span><button onClick={() => onSelectUser(item.id)}>View activity</button></div>)}</div></section>}
+      {isAdmin && <UserDirectory users={users} selectedUserId={selectedUserId} onSelectUser={onSelectUser} onUsersChanged={onUsersChanged} />}
       <section className="panel audit-panel"><div className="panel-title"><div><p className="eyebrow">AUDIT LOG</p><h2>{isAdmin ? selectedUser ? `${selectedUser.username}'s activity` : "All user activity" : "Your recent activity"}</h2></div>{isAdmin && selectedUserId && <button onClick={() => onSelectUser(null)}>Show all</button>}</div><ActivityList activity={activity} showUser={isAdmin && !selectedUserId} /></section>
     </div>
   </div>;
+}
+
+function UserDirectory({ users, selectedUserId, onSelectUser, onUsersChanged }: {
+  users: UserSummary[];
+  selectedUserId: string | null;
+  onSelectUser: (userId: string | null) => void;
+  onUsersChanged: () => Promise<void>;
+}) {
+  const [busyAction, setBusyAction] = useState<{ id: string; action: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<UserSummary | null>(null);
+  const [adminPassword, setAdminPassword] = useState("");
+  const [message, setMessage] = useState("");
+
+  async function changeStatus(target: UserSummary, action: "activate" | "deactivate" | "archive" | "restore") {
+    if (["deactivate", "archive"].includes(action) && !window.confirm(`${action === "archive" ? "Archive" : "Deactivate"} ${target.username}? Their active sessions will end immediately.`)) return;
+    setBusyAction({ id: target.id, action }); setMessage("");
+    try {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(target.id)}`, {
+        method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "The account status could not be updated.");
+      if (body.user.accountStatus !== "active" && selectedUserId === target.id) onSelectUser(null);
+      setMessage(`${target.username} is now ${body.user.accountStatus}.`);
+      await onUsersChanged();
+    } catch (error) { setMessage(error instanceof Error ? error.message : "The account status could not be updated."); }
+    finally { setBusyAction(null); }
+  }
+
+  function requestDelete(target: UserSummary) {
+    setDeleteTarget(target); setAdminPassword(""); setMessage("");
+  }
+
+  async function confirmDelete(event: FormEvent) {
+    event.preventDefault();
+    if (!deleteTarget) return;
+    setBusyAction({ id: deleteTarget.id, action: "delete" }); setMessage("");
+    try {
+      const response = await apiFetch(`/api/users/${encodeURIComponent(deleteTarget.id)}`, {
+        method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: adminPassword }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "The account could not be deleted.");
+      const deletedUsername = deleteTarget.username;
+      if (selectedUserId === deleteTarget.id) onSelectUser(null);
+      setDeleteTarget(null); setAdminPassword(""); setMessage(`${deletedUsername} was permanently deleted.`);
+      await onUsersChanged();
+    } catch (error) { setMessage(error instanceof Error ? error.message : "The account could not be deleted."); }
+    finally { setBusyAction(null); }
+  }
+
+  return <>
+    <section className="panel user-directory">
+      <div className="panel-title"><div><p className="eyebrow">USER DIRECTORY</p><h2>Account management</h2></div><span>{users.length} accounts</span></div>
+      {message && <p className="user-action-message" role="status">{message}</p>}
+      <div className="user-table">
+        <div className="user-table-head"><span>User</span><span>Status</span><span>Scans</span><span>Safe</span><span>Risky</span><span>Last activity</span><span>Actions</span></div>
+        {users.map((item) => {
+          const pending = busyAction?.id === item.id;
+          return <div className={selectedUserId === item.id ? "selected" : ""} key={item.id}>
+            <span className="user-identity"><b>{item.username.slice(0, 1).toUpperCase()}</b><span><strong>{item.username}</strong><small>{item.email || item.role} · {item.emailVerified || item.role === "admin" ? "verified" : "pending verification"}</small></span></span>
+            <span className={`account-status ${item.accountStatus || "active"}`}>{item.accountStatus || "active"}</span>
+            <span>{item.scanCount}</span><span>{item.safeCount}</span><span>{item.riskyCount}</span>
+            <span>{item.lastActivityAt ? new Date(item.lastActivityAt).toLocaleString() : "No activity"}</span>
+            <span className="user-actions">
+              <button onClick={() => onSelectUser(item.id)}>Activity</button>
+              {item.role === "admin" ? <small>Protected</small> : <>
+                {item.accountStatus === "active" && <button className="deactivate" disabled={pending} onClick={() => void changeStatus(item, "deactivate")}>Deactivate</button>}
+                {item.accountStatus === "deactivated" && <button className="activate" disabled={pending} onClick={() => void changeStatus(item, "activate")}>Activate</button>}
+                {item.accountStatus !== "archived" && <button className="archive" disabled={pending} onClick={() => void changeStatus(item, "archive")}>Archive</button>}
+                {item.accountStatus === "archived" && <button className="activate" disabled={pending} onClick={() => void changeStatus(item, "restore")}>Restore</button>}
+                <button className="delete" disabled={pending} onClick={() => requestDelete(item)}>Delete</button>
+              </>}
+            </span>
+          </div>;
+        })}
+      </div>
+    </section>
+    {deleteTarget && <div className="account-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busyAction) setDeleteTarget(null); }}>
+      <form className="account-modal" role="dialog" aria-modal="true" aria-labelledby="delete-account-title" onSubmit={confirmDelete}>
+        <p className="eyebrow">PERMANENT ACTION</p><h2 id="delete-account-title">Delete {deleteTarget.username}?</h2>
+        <p>This permanently removes the account. Its historical scans and audit records remain anonymized for security reporting.</p>
+        <label>Enter your administrator password<input type="password" autoComplete="current-password" required value={adminPassword} onChange={(event) => setAdminPassword(event.target.value)} placeholder="Administrator password" /></label>
+        {message && <p className="form-message" role="alert">{message}</p>}
+        <div><button type="button" className="secondary-action" disabled={Boolean(busyAction)} onClick={() => { setDeleteTarget(null); setAdminPassword(""); setMessage(""); }}>Cancel</button><button className="danger-action" disabled={Boolean(busyAction) || !adminPassword}>{busyAction ? "Deleting…" : "Permanently delete"}</button></div>
+      </form>
+    </div>}
+  </>;
+}
+
+function AlertSettingsPanel() {
+  const [alertEmail, setAlertEmail] = useState("");
+  const [savedEmail, setSavedEmail] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    void apiFetch("/api/admin/alert-settings").then(async (response) => {
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "Alert settings could not be loaded.");
+      if (active) { setAlertEmail(body.alertEmail || ""); setSavedEmail(body.alertEmail || ""); }
+    }).catch((error) => { if (active) setMessage(error instanceof Error ? error.message : "Alert settings could not be loaded."); })
+      .finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, []);
+
+  async function save(event: FormEvent) {
+    event.preventDefault(); setBusy(true); setMessage("");
+    try {
+      const response = await apiFetch("/api/admin/alert-settings", {
+        method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ alertEmail }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "Alert settings could not be saved.");
+      setAlertEmail(body.alertEmail || ""); setSavedEmail(body.alertEmail || "");
+      setMessage(body.alertEmail ? "Threat alerts will be sent to this address." : "Threat-alert emails are disabled until an address is entered.");
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Alert settings could not be saved."); }
+    finally { setBusy(false); }
+  }
+
+  return <section className="panel alert-settings-panel">
+    <div className="panel-title"><div><p className="eyebrow">EMAIL REPORTING</p><h2>DICT / test alert recipient</h2></div><span>{savedEmail ? "Configured" : "Not configured"}</span></div>
+    <p>Suspicious and malicious QR results are emailed here. Detected links enter the pending intelligence list and require administrator approval.</p>
+    <form onSubmit={save}><label>Recipient email<input type="email" maxLength={254} value={alertEmail} onChange={(event) => setAlertEmail(event.target.value)} placeholder="your-test-email@example.com" /></label><button className="primary-action" disabled={busy}>{busy ? "Saving…" : "Save recipient"}</button></form>
+    {message && <p className="form-message" role="status">{message}</p>}
+  </section>;
 }
 
 function ActivityList({ activity, showUser }: { activity: Activity[]; showUser: boolean }) {
@@ -630,14 +828,16 @@ function GoogleSignInButton({ disabled, onCredential, onError }: {
   </>;
 }
 
-function AuthScreen({ mode, form, message, busy, onModeChange, onFormChange, onSubmit, onGoogleCredential, onGoogleError }: {
+function AuthScreen({ mode, form, message, pendingVerificationEmail, busy, onModeChange, onFormChange, onSubmit, onResendVerification, onGoogleCredential, onGoogleError }: {
   mode: "login" | "register";
   form: { username: string; email: string; password: string; confirmPassword: string };
   message: string;
+  pendingVerificationEmail: string;
   busy: boolean;
   onModeChange: (mode: "login" | "register") => void;
   onFormChange: (form: { username: string; email: string; password: string; confirmPassword: string }) => void;
   onSubmit: (event: FormEvent) => void;
+  onResendVerification: () => void;
   onGoogleCredential: (credential: string) => void;
   onGoogleError: (message: string) => void;
 }) {
@@ -658,6 +858,7 @@ function AuthScreen({ mode, form, message, busy, onModeChange, onFormChange, onS
       {GOOGLE_CLIENT_ID && <div className="auth-divider"><span>or</span></div>}
       <GoogleSignInButton disabled={busy} onCredential={onGoogleCredential} onError={onGoogleError} />
       {message && <p className="form-message" role="alert">{message}</p>}
+      {mode === "login" && pendingVerificationEmail && <button className="resend-verification" type="button" disabled={busy} onClick={onResendVerification}>Resend verification email</button>}
     </form>
   </section></main>;
 }

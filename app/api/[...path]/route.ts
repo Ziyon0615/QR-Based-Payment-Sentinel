@@ -1,15 +1,21 @@
 import { analyzePayload } from "../../../backend/engine.mjs";
+import { isEmailConfigured } from "../../../backend/email.mjs";
+import { deliverVerificationEmail, reportRiskyScan } from "../../../backend/notifications.mjs";
 import { verifyGoogleCredential } from "../../../backend/google-auth.mjs";
 import {
   addIoc,
   authenticateGoogleUser,
   authenticateUser,
+  createEmailVerificationToken,
   createSession,
   deleteIoc,
   deleteSession,
+  deleteUserAccount,
   findIocMatches,
+  getAlertSettings,
   getSessionUser,
   getStats,
+  getUserForVerificationEmail,
   listActivity,
   listIocs,
   listScans,
@@ -18,6 +24,9 @@ import {
   registerUser,
   reviewIoc,
   saveScan,
+  updateAlertSettings,
+  updateUserStatus,
+  verifyEmailToken,
 } from "../../../backend/postgres-database.mjs";
 
 export const runtime = "nodejs";
@@ -74,6 +83,10 @@ function allowLoginAttempt(request: Request) {
   return true;
 }
 
+function publicAppUrl(request: Request) {
+  return String(process.env.PUBLIC_APP_URL || new URL(request.url).origin).trim();
+}
+
 async function handle(request: Request) {
   const url = new URL(request.url);
   try {
@@ -88,7 +101,7 @@ async function handle(request: Request) {
       if (!allowLoginAttempt(request)) return json(429, { error: "Too many login attempts. Try again in a few minutes." });
       const input = await readJson(request);
       const user = await authenticateUser(input.email || input.username, input.password);
-      if (!user) return json(401, { error: "Invalid email or password." });
+      if (!user) return json(401, { error: "Invalid email or username, or password." });
       loginAttempts.delete(clientAddress(request));
       const session = await createSession(user.id);
       await logActivity(user.id, "signed_in");
@@ -109,9 +122,32 @@ async function handle(request: Request) {
       if (!allowLoginAttempt(request)) return json(429, { error: "Too many registration attempts. Try again in a few minutes." });
       const input = await readJson(request);
       const user = await registerUser(input);
+      const verification = await createEmailVerificationToken(user.id);
+      const delivery = await deliverVerificationEmail({ user, token: verification.token, appUrl: publicAppUrl(request) });
+      await logActivity(user.id, "registration_pending", { emailSent: Boolean(delivery.sent) });
+      return json(201, { verificationRequired: true, email: user.email, emailSent: Boolean(delivery.sent) });
+    }
+    if (request.method === "POST" && url.pathname === "/api/auth/verify") {
+      const input = await readJson(request);
+      const user = await verifyEmailToken(input.token);
+      if (!user) return json(400, { error: "This verification link is invalid or has expired." });
       const session = await createSession(user.id);
+      await logActivity(user.id, "email_verified");
       await logActivity(user.id, "account_created");
-      return json(201, { user }, { "set-cookie": sessionCookie(session.token) });
+      return json(200, { user }, { "set-cookie": sessionCookie(session.token) });
+    }
+    if (request.method === "POST" && url.pathname === "/api/auth/resend-verification") {
+      if (!allowLoginAttempt(request)) return json(429, { error: "Too many verification requests. Try again in a few minutes." });
+      const input = await readJson(request);
+      const pendingUser = await getUserForVerificationEmail(input.email);
+      let emailSent = false;
+      if (pendingUser) {
+        const verification = await createEmailVerificationToken(pendingUser.id);
+        const delivery = await deliverVerificationEmail({ user: pendingUser, token: verification.token, appUrl: publicAppUrl(request) });
+        emailSent = Boolean(delivery.sent);
+        await logActivity(pendingUser.id, "verification_resent", { emailSent });
+      }
+      return json(200, { ok: true, deliveryConfigured: isEmailConfigured(), message: "If that unverified account exists, a new verification email has been requested." });
     }
     if (request.method === "POST" && url.pathname === "/api/auth/logout") {
       const token = cookieValue(request, "qr_sentinel_session");
@@ -132,6 +168,41 @@ async function handle(request: Request) {
     if (request.method === "GET" && url.pathname === "/api/users") {
       if (user.role !== "admin") return json(403, { error: "Administrator access required." });
       return json(200, { users: await listUsers() });
+    }
+    if (url.pathname.startsWith("/api/users/")) {
+      if (user.role !== "admin") return json(403, { error: "Administrator access required." });
+      const id = decodeURIComponent(url.pathname.slice("/api/users/".length));
+      if (!id || id.includes("/")) return json(404, { error: "User account not found." });
+      if (id === user.id) return json(400, { error: "You cannot manage your own administrator account." });
+      if (request.method === "PATCH") {
+        const input = await readJson(request);
+        const statusByAction: Record<string, string> = { activate: "active", deactivate: "deactivated", archive: "archived", restore: "active" };
+        const status = statusByAction[input.action];
+        if (!status) return json(400, { error: "action must be activate, deactivate, archive, or restore" });
+        const target = await updateUserStatus(id, status);
+        if (!target) return json(404, { error: "User account not found." });
+        await logActivity(user.id, `user_${input.action}d`, { targetUserId: target.id, targetUsername: target.username, accountStatus: status });
+        return json(200, { user: target });
+      }
+      if (request.method === "DELETE") {
+        const input = await readJson(request);
+        const confirmedAdmin = await authenticateUser(user.username, input.password);
+        if (!confirmedAdmin || confirmedAdmin.id !== user.id) return json(401, { error: "Administrator password is incorrect." });
+        const target = await deleteUserAccount(id);
+        if (!target) return json(404, { error: "User account not found." });
+        await logActivity(user.id, "user_deleted", { targetUserId: target.id, targetUsername: target.username, targetEmail: target.email });
+        return json(200, { deleted: true, user: target });
+      }
+    }
+    if (url.pathname === "/api/admin/alert-settings") {
+      if (user.role !== "admin") return json(403, { error: "Administrator access required." });
+      if (request.method === "GET") return json(200, await getAlertSettings());
+      if (request.method === "PATCH") {
+        const input = await readJson(request);
+        const settings = await updateAlertSettings(input.alertEmail, user.id);
+        await logActivity(user.id, "alert_email_updated", { alertEmail: settings.alertEmail });
+        return json(200, settings);
+      }
     }
     if (request.method === "GET" && url.pathname === "/api/activity") {
       const requestedUserId = user.role === "admin" ? url.searchParams.get("userId") : user.id;
@@ -178,14 +249,16 @@ async function handle(request: Request) {
       });
       const scan = await saveScan(analysis, { ...input, userId: user.id });
       await logActivity(user.id, "qr_scanned", { scanId: scan.id, classification: scan.classification, riskScore: scan.riskScore, source: scan.source });
-      return json(201, scan);
+      const threatReport = await reportRiskyScan({ scan, user, addIoc, listIocs, getAlertSettings });
+      if (threatReport.required) await logActivity(user.id, "threat_report_queued", { scanId: scan.id, classification: scan.classification, emailStatus: threatReport.emailStatus, queuedIndicators: threatReport.queuedIndicators.length });
+      return json(201, { ...scan, threatReport });
     }
     return json(404, { error: "Not found" });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unexpected server error";
     const status = /already registered|duplicate key/i.test(message)
       ? 409
-      : /required|limit|JSON|Payload|Username|Password|Gmail|Google|email|credential|authentication/i.test(message)
+      : /required|limit|JSON|Payload|Username|Password|Gmail|Google|email|credential|authentication|verification|expired|account is|deactivated|archived|account status|Administrator accounts/i.test(message)
         ? 400
         : 500;
     return json(status, { error: message });

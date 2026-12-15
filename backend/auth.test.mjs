@@ -1,16 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 async function startApi() {
   const directory = await mkdtemp(join(tmpdir(), "qr-sentinel-auth-"));
   const port = 18000 + Math.floor(Math.random() * 1000);
+  const emailCapturePath = join(directory, "emails.jsonl");
   const child = spawn(process.execPath, ["backend/server.mjs"], {
     cwd: process.cwd(),
-    env: { ...process.env, PORT: String(port), DATABASE_PATH: join(directory, "test.db") },
+    env: { ...process.env, NODE_ENV: "test", PORT: String(port), DATABASE_PATH: join(directory, "test.db"), EMAIL_TEST_CAPTURE_PATH: emailCapturePath, PUBLIC_APP_URL: "http://localhost:3000" },
     stdio: ["ignore", "pipe", "pipe"],
   });
 
@@ -19,7 +20,7 @@ async function startApi() {
     if (child.exitCode !== null) throw new Error(`API exited before startup with code ${child.exitCode}.`);
     try {
       const response = await fetch(`${baseUrl}/api/health`);
-      if (response.ok) return { baseUrl, child, directory };
+      if (response.ok) return { baseUrl, child, directory, emailCapturePath };
     } catch { /* API is still starting. */ }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -59,6 +60,14 @@ test("protects application data and supports login, registration, and logout", a
   const authorized = await fetch(`${api.baseUrl}/api/scans`, { headers: { cookie: adminCookie } });
   assert.equal(authorized.status, 200);
 
+  const savedAlertSettings = await fetch(`${api.baseUrl}/api/admin/alert-settings`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", cookie: adminCookie },
+    body: JSON.stringify({ alertEmail: "dict-test@example.com" }),
+  });
+  assert.equal(savedAlertSettings.status, 200);
+  assert.equal((await savedAlertSettings.json()).alertEmail, "dict-test@example.com");
+
   const adminIndicator = await fetch(`${api.baseUrl}/api/iocs`, {
     method: "POST",
     headers: { "content-type": "application/json", cookie: adminCookie },
@@ -77,10 +86,45 @@ test("protects application data and supports login, registration, and logout", a
   });
   assert.equal(registration.status, 201);
   const registrationBody = await registration.json();
-  assert.equal(registrationBody.user.role, "user");
-  assert.equal(registrationBody.user.username, "new_user");
-  const userCookie = registration.headers.get("set-cookie")?.split(";", 1)[0];
+  assert.equal(registrationBody.verificationRequired, true);
+  assert.equal(registrationBody.emailSent, true);
+  assert.equal(registration.headers.get("set-cookie"), null);
+
+  const unverifiedLogin = await fetch(`${api.baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "NEW_USER@example.com", password: "secure-pass-123" }),
+  });
+  assert.equal(unverifiedLogin.status, 400);
+
+  const messages = (await readFile(api.emailCapturePath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const verificationMessage = messages.find((message) => message.to === "new_user@example.com");
+  assert.ok(verificationMessage);
+  const verificationUrl = verificationMessage.text.match(/https?:\/\/\S+/)?.[0];
+  assert.ok(verificationUrl);
+  const verificationToken = new URL(verificationUrl).searchParams.get("verify");
+  assert.ok(verificationToken);
+
+  const verification = await fetch(`${api.baseUrl}/api/auth/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: verificationToken }),
+  });
+  assert.equal(verification.status, 200);
+  const verificationBody = await verification.json();
+  assert.equal(verificationBody.user.role, "user");
+  assert.equal(verificationBody.user.username, "new_user");
+  assert.equal(verificationBody.user.emailVerified, true);
+  registrationBody.user = verificationBody.user;
+  const userCookie = verification.headers.get("set-cookie")?.split(";", 1)[0];
   assert.ok(userCookie);
+
+  const reusedVerification = await fetch(`${api.baseUrl}/api/auth/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: verificationToken }),
+  });
+  assert.equal(reusedVerification.status, 400);
 
   const emailLogin = await fetch(`${api.baseUrl}/api/auth/login`, {
     method: "POST",
@@ -194,7 +238,11 @@ test("protects application data and supports login, registration, and logout", a
     body: JSON.stringify({ payload: "https://reported.example/pay", resolveRedirects: false, source: "test" }),
   });
   assert.equal(scanAfterApproval.status, 201);
-  assert.ok((await scanAfterApproval.json()).indicators.some((item) => item.category === "Threat intelligence"));
+  const scanAfterApprovalBody = await scanAfterApproval.json();
+  assert.ok(scanAfterApprovalBody.indicators.some((item) => item.category === "Threat intelligence"));
+  assert.equal(scanAfterApprovalBody.threatReport.emailSent, true);
+  const capturedAfterAlert = (await readFile(api.emailCapturePath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.ok(capturedAfterAlert.some((message) => message.to === "dict-test@example.com" && message.subject.includes("QR Sentinel")));
 
   const attemptedApprovedOverwrite = await fetch(`${api.baseUrl}/api/iocs`, {
     method: "POST",
@@ -301,6 +349,84 @@ test("protects application data and supports login, registration, and logout", a
     body: JSON.stringify({ username: "valid_user", password: "secure-pass-123" }),
   });
   assert.equal(missingEmail.status, 400);
+
+  const forbiddenUserManagement = await fetch(`${api.baseUrl}/api/users/${registrationBody.user.id}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", cookie: userCookie },
+    body: JSON.stringify({ action: "deactivate" }),
+  });
+  assert.equal(forbiddenUserManagement.status, 403);
+
+  const deactivation = await fetch(`${api.baseUrl}/api/users/${registrationBody.user.id}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", cookie: adminCookie },
+    body: JSON.stringify({ action: "deactivate" }),
+  });
+  assert.equal(deactivation.status, 200);
+  assert.equal((await deactivation.json()).user.accountStatus, "deactivated");
+  const revokedSession = await fetch(`${api.baseUrl}/api/scans`, { headers: { cookie: userCookie } });
+  assert.equal(revokedSession.status, 401);
+  const deactivatedLogin = await fetch(`${api.baseUrl}/api/auth/login`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "new_user@example.com", password: "secure-pass-123" }),
+  });
+  assert.equal(deactivatedLogin.status, 400);
+
+  const activation = await fetch(`${api.baseUrl}/api/users/${registrationBody.user.id}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", cookie: adminCookie },
+    body: JSON.stringify({ action: "activate" }),
+  });
+  assert.equal(activation.status, 200);
+  assert.equal((await activation.json()).user.accountStatus, "active");
+
+  const archive = await fetch(`${api.baseUrl}/api/users/${registrationBody.user.id}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", cookie: adminCookie },
+    body: JSON.stringify({ action: "archive" }),
+  });
+  assert.equal(archive.status, 200);
+  assert.equal((await archive.json()).user.accountStatus, "archived");
+  const archivedLogin = await fetch(`${api.baseUrl}/api/auth/login`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "new_user@example.com", password: "secure-pass-123" }),
+  });
+  assert.equal(archivedLogin.status, 400);
+
+  const restore = await fetch(`${api.baseUrl}/api/users/${registrationBody.user.id}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", cookie: adminCookie },
+    body: JSON.stringify({ action: "restore" }),
+  });
+  assert.equal(restore.status, 200);
+  assert.equal((await restore.json()).user.accountStatus, "active");
+
+  const wrongAdminPasswordDelete = await fetch(`${api.baseUrl}/api/users/${registrationBody.user.id}`, {
+    method: "DELETE",
+    headers: { "content-type": "application/json", cookie: adminCookie },
+    body: JSON.stringify({ password: "wrong-password" }),
+  });
+  assert.equal(wrongAdminPasswordDelete.status, 401);
+
+  const deleteAccount = await fetch(`${api.baseUrl}/api/users/${registrationBody.user.id}`, {
+    method: "DELETE",
+    headers: { "content-type": "application/json", cookie: adminCookie },
+    body: JSON.stringify({ password: "qradmin123" }),
+  });
+  assert.equal(deleteAccount.status, 200);
+  assert.equal((await deleteAccount.json()).deleted, true);
+  const deletedLogin = await fetch(`${api.baseUrl}/api/auth/login`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "new_user@example.com", password: "secure-pass-123" }),
+  });
+  assert.equal(deletedLogin.status, 401);
+
+  const selfManagement = await fetch(`${api.baseUrl}/api/users/${(await (await fetch(`${api.baseUrl}/api/auth/me`, { headers: { cookie: adminCookie } })).json()).user.id}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", cookie: adminCookie },
+    body: JSON.stringify({ action: "archive" }),
+  });
+  assert.equal(selfManagement.status, 400);
 
   const logout = await fetch(`${api.baseUrl}/api/auth/logout`, {
     method: "POST",

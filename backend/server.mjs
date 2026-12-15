@@ -1,7 +1,9 @@
 import { createServer } from "node:http";
 import { analyzePayload } from "./engine.mjs";
+import { isEmailConfigured } from "./email.mjs";
+import { deliverVerificationEmail, reportRiskyScan } from "./notifications.mjs";
 import { verifyGoogleCredential } from "./google-auth.mjs";
-import { addIoc, authenticateGoogleUser, authenticateUser, createSession, deleteIoc, deleteSession, findIocMatches, getSessionUser, getStats, listActivity, listIocs, listScans, listUsers, logActivity, registerUser, reviewIoc, saveScan } from "./repository.mjs";
+import { addIoc, authenticateGoogleUser, authenticateUser, createEmailVerificationToken, createSession, deleteIoc, deleteSession, deleteUserAccount, findIocMatches, getAlertSettings, getSessionUser, getStats, getUserForVerificationEmail, listActivity, listIocs, listScans, listUsers, logActivity, registerUser, reviewIoc, saveScan, updateAlertSettings, updateUserStatus, verifyEmailToken } from "./repository.mjs";
 
 const port = Number(process.env.PORT || 8000);
 const allowedOrigins = new Set((process.env.ALLOWED_ORIGINS || "http://localhost:3000,http://127.0.0.1:3000").split(",").map((value) => value.trim()));
@@ -79,6 +81,10 @@ function clearLoginAttempts(request) {
   loginAttempts.delete(request.socket.remoteAddress || "unknown");
 }
 
+function publicAppUrl(request) {
+  return String(process.env.PUBLIC_APP_URL || request.headers.origin || "http://localhost:3000").trim();
+}
+
 const server = createServer(async (request, response) => {
   if (request.method === "OPTIONS") {
     response.writeHead(204, corsHeaders(request));
@@ -96,7 +102,7 @@ const server = createServer(async (request, response) => {
       if (!allowLoginAttempt(request)) return send(request, response, 429, { error: "Too many login attempts. Try again in a few minutes." });
       const input = await readJson(request);
       const user = await authenticateUser(input.email || input.username, input.password);
-      if (!user) return send(request, response, 401, { error: "Invalid email or password." });
+      if (!user) return send(request, response, 401, { error: "Invalid email or username, or password." });
       clearLoginAttempts(request);
       const session = await createSession(user.id);
       await logActivity(user.id, "signed_in");
@@ -117,9 +123,32 @@ const server = createServer(async (request, response) => {
       if (!allowLoginAttempt(request)) return send(request, response, 429, { error: "Too many registration attempts. Try again in a few minutes." });
       const input = await readJson(request);
       const user = await registerUser(input);
+      const verification = await createEmailVerificationToken(user.id);
+      const delivery = await deliverVerificationEmail({ user, token: verification.token, appUrl: publicAppUrl(request) });
+      await logActivity(user.id, "registration_pending", { emailSent: Boolean(delivery.sent) });
+      return send(request, response, 201, { verificationRequired: true, email: user.email, emailSent: Boolean(delivery.sent) });
+    }
+    if (request.method === "POST" && url.pathname === "/api/auth/verify") {
+      const input = await readJson(request);
+      const user = await verifyEmailToken(input.token);
+      if (!user) return send(request, response, 400, { error: "This verification link is invalid or has expired." });
       const session = await createSession(user.id);
+      await logActivity(user.id, "email_verified");
       await logActivity(user.id, "account_created");
-      return send(request, response, 201, { user }, { "set-cookie": sessionCookie(session.token) });
+      return send(request, response, 200, { user }, { "set-cookie": sessionCookie(session.token) });
+    }
+    if (request.method === "POST" && url.pathname === "/api/auth/resend-verification") {
+      if (!allowLoginAttempt(request)) return send(request, response, 429, { error: "Too many verification requests. Try again in a few minutes." });
+      const input = await readJson(request);
+      const user = await getUserForVerificationEmail(input.email);
+      let emailSent = false;
+      if (user) {
+        const verification = await createEmailVerificationToken(user.id);
+        const delivery = await deliverVerificationEmail({ user, token: verification.token, appUrl: publicAppUrl(request) });
+        emailSent = Boolean(delivery.sent);
+        await logActivity(user.id, "verification_resent", { emailSent });
+      }
+      return send(request, response, 200, { ok: true, deliveryConfigured: isEmailConfigured(), message: "If that unverified account exists, a new verification email has been requested." });
     }
     if (request.method === "POST" && url.pathname === "/api/auth/logout") {
       const token = cookieValue(request, "qr_sentinel_session");
@@ -136,6 +165,41 @@ const server = createServer(async (request, response) => {
     if (request.method === "GET" && url.pathname === "/api/users") {
       if (user.role !== "admin") return send(request, response, 403, { error: "Administrator access required." });
       return send(request, response, 200, { users: await listUsers() });
+    }
+    if (url.pathname.startsWith("/api/users/")) {
+      if (user.role !== "admin") return send(request, response, 403, { error: "Administrator access required." });
+      const id = decodeURIComponent(url.pathname.slice("/api/users/".length));
+      if (!id || id.includes("/")) return send(request, response, 404, { error: "User account not found." });
+      if (id === user.id) return send(request, response, 400, { error: "You cannot manage your own administrator account." });
+      if (request.method === "PATCH") {
+        const input = await readJson(request);
+        const statusByAction = { activate: "active", deactivate: "deactivated", archive: "archived", restore: "active" };
+        const status = statusByAction[input.action];
+        if (!status) return send(request, response, 400, { error: "action must be activate, deactivate, archive, or restore" });
+        const target = await updateUserStatus(id, status);
+        if (!target) return send(request, response, 404, { error: "User account not found." });
+        await logActivity(user.id, `user_${input.action}d`, { targetUserId: target.id, targetUsername: target.username, accountStatus: status });
+        return send(request, response, 200, { user: target });
+      }
+      if (request.method === "DELETE") {
+        const input = await readJson(request);
+        const confirmedAdmin = await authenticateUser(user.username, input.password);
+        if (!confirmedAdmin || confirmedAdmin.id !== user.id) return send(request, response, 401, { error: "Administrator password is incorrect." });
+        const target = await deleteUserAccount(id);
+        if (!target) return send(request, response, 404, { error: "User account not found." });
+        await logActivity(user.id, "user_deleted", { targetUserId: target.id, targetUsername: target.username, targetEmail: target.email });
+        return send(request, response, 200, { deleted: true, user: target });
+      }
+    }
+    if (url.pathname === "/api/admin/alert-settings") {
+      if (user.role !== "admin") return send(request, response, 403, { error: "Administrator access required." });
+      if (request.method === "GET") return send(request, response, 200, await getAlertSettings());
+      if (request.method === "PATCH") {
+        const input = await readJson(request);
+        const settings = await updateAlertSettings(input.alertEmail, user.id);
+        await logActivity(user.id, "alert_email_updated", { alertEmail: settings.alertEmail });
+        return send(request, response, 200, settings);
+      }
     }
     if (request.method === "GET" && url.pathname === "/api/activity") {
       const requestedUserId = user.role === "admin" ? url.searchParams.get("userId") : user.id;
@@ -181,14 +245,16 @@ const server = createServer(async (request, response) => {
       });
       const scan = await saveScan(analysis, { ...input, userId: user.id });
       await logActivity(user.id, "qr_scanned", { scanId: scan.id, classification: scan.classification, riskScore: scan.riskScore, source: scan.source });
-      return send(request, response, 201, scan);
+      const threatReport = await reportRiskyScan({ scan, user, addIoc, listIocs, getAlertSettings });
+      if (threatReport.required) await logActivity(user.id, "threat_report_queued", { scanId: scan.id, classification: scan.classification, emailStatus: threatReport.emailStatus, queuedIndicators: threatReport.queuedIndicators.length });
+      return send(request, response, 201, { ...scan, threatReport });
     }
     return send(request, response, 404, { error: "Not found" });
   } catch (error) {
     const message = error?.message || "Unexpected server error";
     const status = /already registered/i.test(message)
       ? 409
-      : /required|limit|JSON|Payload|Username|Password|Gmail|Google|email|credential|authentication/i.test(message)
+      : /required|limit|JSON|Payload|Username|Password|Gmail|Google|email|credential|authentication|verification|expired|account is|deactivated|archived|account status|Administrator accounts/i.test(message)
         ? 400
         : 500;
     return send(request, response, status, { error: message });

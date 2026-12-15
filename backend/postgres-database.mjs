@@ -29,6 +29,8 @@ function publicUser(row) {
     username: row.username,
     email: row.email,
     role: row.role,
+    emailVerified: Boolean(row.email_verified_at),
+    accountStatus: row.account_status || "active",
     createdAt: new Date(row.created_at).toISOString(),
   } : null;
 }
@@ -84,7 +86,7 @@ export async function registerUser(input) {
   if (existing.rows.some((row) => row.email?.toLowerCase() === email)) throw new Error("Email address is already registered.");
 
   const salt = randomBytes(16).toString("hex");
-  const user = { id: randomUUID(), username, email, role: "user", createdAt: new Date().toISOString() };
+  const user = { id: randomUUID(), username, email, role: "user", emailVerified: false, accountStatus: "active", createdAt: new Date().toISOString() };
   await pool.query(
     "INSERT INTO users (id, username, email, password_hash, password_salt, role, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     [user.id, user.username, user.email, passwordHash(password, salt), salt, user.role, user.createdAt],
@@ -100,7 +102,57 @@ export async function authenticateUser(identifierInput, passwordInput) {
   if (!row) return null;
   const supplied = Buffer.from(passwordHash(password, row.password_salt), "hex");
   const stored = Buffer.from(row.password_hash, "hex");
-  return supplied.length === stored.length && timingSafeEqual(supplied, stored) ? publicUser(row) : null;
+  if (supplied.length !== stored.length || !timingSafeEqual(supplied, stored)) return null;
+  if ((row.account_status || "active") !== "active") throw new Error(`This account is ${row.account_status}. Contact an administrator.`);
+  if (!row.email_verified_at) throw new Error("Verify your email address before signing in.");
+  return publicUser(row);
+}
+
+export async function createEmailVerificationToken(userId) {
+  await pool.query("DELETE FROM email_verification_tokens WHERE user_id = $1 OR expires_at <= NOW()", [userId]);
+  const token = randomBytes(32).toString("hex");
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const createdAt = new Date();
+  const expiresAt = new Date(createdAt.getTime() + 30 * 60 * 1000);
+  await pool.query(
+    "INSERT INTO email_verification_tokens (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+    [tokenHash, userId, createdAt, expiresAt],
+  );
+  return { token, expiresAt };
+}
+
+export async function getUserForVerificationEmail(emailInput) {
+  const email = String(emailInput || "").trim().toLowerCase();
+  const result = await pool.query("SELECT * FROM users WHERE lower(email) = lower($1) AND email_verified_at IS NULL LIMIT 1", [email]);
+  return publicUser(result.rows[0]);
+}
+
+export async function verifyEmailToken(token) {
+  const tokenHash = createHash("sha256").update(String(token || "")).digest("hex");
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(`
+      SELECT users.* FROM email_verification_tokens
+      JOIN users ON users.id = email_verification_tokens.user_id
+      WHERE email_verification_tokens.token_hash = $1 AND email_verification_tokens.expires_at > NOW()
+      LIMIT 1 FOR UPDATE OF email_verification_tokens
+    `, [tokenHash]);
+    const row = result.rows[0];
+    if (!row) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    const verified = await client.query("UPDATE users SET email_verified_at = NOW() WHERE id = $1 RETURNING *", [row.id]);
+    await client.query("DELETE FROM email_verification_tokens WHERE user_id = $1", [row.id]);
+    await client.query("COMMIT");
+    return publicUser(verified.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 async function availableUsername(client, email) {
@@ -126,6 +178,7 @@ export async function authenticateGoogleUser(profile) {
     await client.query("BEGIN");
     const googleResult = await client.query("SELECT * FROM users WHERE google_subject = $1 LIMIT 1 FOR UPDATE", [subject]);
     if (googleResult.rows[0]) {
+      if ((googleResult.rows[0].account_status || "active") !== "active") throw new Error(`This account is ${googleResult.rows[0].account_status}. Contact an administrator.`);
       await client.query("COMMIT");
       return publicUser(googleResult.rows[0]);
     }
@@ -142,8 +195,8 @@ export async function authenticateGoogleUser(profile) {
     const salt = randomBytes(16).toString("hex");
     const user = { id: randomUUID(), username, email, role: "user", createdAt: new Date().toISOString() };
     const inserted = await client.query(
-      "INSERT INTO users (id, username, email, google_subject, password_hash, password_salt, role, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *",
-      [user.id, user.username, user.email, subject, passwordHash(randomBytes(32).toString("hex"), salt), salt, user.role, user.createdAt],
+      "INSERT INTO users (id, username, email, google_subject, password_hash, password_salt, role, email_verified_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *",
+      [user.id, user.username, user.email, subject, passwordHash(randomBytes(32).toString("hex"), salt), salt, user.role, user.createdAt, user.createdAt],
     );
     await client.query("COMMIT");
     return publicUser(inserted.rows[0]);
@@ -156,6 +209,8 @@ export async function authenticateGoogleUser(profile) {
 }
 
 export async function createSession(userId) {
+  const account = await pool.query("SELECT account_status FROM users WHERE id = $1 LIMIT 1", [userId]);
+  if (!account.rows[0] || account.rows[0].account_status !== "active") throw new Error("This account is not active. Contact an administrator.");
   await pool.query("DELETE FROM sessions WHERE expires_at <= NOW()");
   const token = randomBytes(32).toString("hex");
   const tokenHash = createHash("sha256").update(token).digest("hex");
@@ -174,7 +229,7 @@ export async function getSessionUser(token) {
   const result = await pool.query(`
     SELECT users.* FROM sessions
     JOIN users ON users.id = sessions.user_id
-    WHERE sessions.token_hash = $1 AND sessions.expires_at > NOW()
+    WHERE sessions.token_hash = $1 AND sessions.expires_at > NOW() AND users.account_status = 'active'
     LIMIT 1
   `, [tokenHash]);
   return publicUser(result.rows[0]);
@@ -338,7 +393,7 @@ export async function getStats(userId = null) {
     const [usersResult, todayResult, dailyResult, topUsersResult] = await Promise.all([
       pool.query(`
         SELECT COUNT(*)::int total_users,
-          COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM scans WHERE scans.user_id = users.id))::int active_users
+          COUNT(*) FILTER (WHERE users.account_status = 'active' AND EXISTS (SELECT 1 FROM scans WHERE scans.user_id = users.id))::int active_users
         FROM users WHERE role = 'user'
       `),
       pool.query("SELECT COUNT(*)::int total FROM scans WHERE created_at >= date_trunc('day', NOW())"),
@@ -395,14 +450,14 @@ export async function listActivity(limit = 100, userId = null) {
 
 export async function listUsers() {
   const result = await pool.query(`
-    SELECT users.id, users.username, users.email, users.role, users.created_at,
+    SELECT users.id, users.username, users.email, users.role, users.email_verified_at, users.account_status, users.status_updated_at, users.created_at,
       COUNT(scans.id)::int scan_count,
       COUNT(scans.id) FILTER (WHERE scans.classification = 'Safe')::int safe_count,
       COUNT(scans.id) FILTER (WHERE scans.classification IN ('Suspicious', 'Malicious'))::int risky_count,
       MAX(scans.created_at) last_scan_at,
       (SELECT MAX(audit_logs.created_at) FROM audit_logs WHERE audit_logs.user_id = users.id) last_activity_at
     FROM users LEFT JOIN scans ON scans.user_id = users.id
-    GROUP BY users.id, users.username, users.email, users.role, users.created_at
+    GROUP BY users.id, users.username, users.email, users.role, users.email_verified_at, users.account_status, users.status_updated_at, users.created_at
     ORDER BY users.created_at DESC
   `);
   return result.rows.map((row) => ({
@@ -410,6 +465,9 @@ export async function listUsers() {
     username: row.username,
     email: row.email,
     role: row.role,
+    emailVerified: Boolean(row.email_verified_at),
+    accountStatus: row.account_status || "active",
+    statusUpdatedAt: row.status_updated_at ? new Date(row.status_updated_at).toISOString() : null,
     createdAt: new Date(row.created_at).toISOString(),
     scanCount: row.scan_count || 0,
     safeCount: row.safe_count || 0,
@@ -417,5 +475,63 @@ export async function listUsers() {
     lastScanAt: row.last_scan_at ? new Date(row.last_scan_at).toISOString() : null,
     lastActivityAt: row.last_activity_at ? new Date(row.last_activity_at).toISOString() : null,
   }));
+}
+
+export async function updateUserStatus(userId, status) {
+  if (!["active", "deactivated", "archived"].includes(status)) throw new Error("Invalid account status.");
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const existingResult = await client.query("SELECT * FROM users WHERE id = $1 LIMIT 1 FOR UPDATE", [userId]);
+    const existing = existingResult.rows[0];
+    if (!existing) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    if (existing.role === "admin") throw new Error("Administrator accounts cannot be managed here.");
+    const updated = await client.query("UPDATE users SET account_status = $1, status_updated_at = NOW() WHERE id = $2 RETURNING *", [status, userId]);
+    if (status !== "active") await client.query("DELETE FROM sessions WHERE user_id = $1", [userId]);
+    await client.query("COMMIT");
+    return publicUser(updated.rows[0]);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function deleteUserAccount(userId) {
+  const result = await pool.query("DELETE FROM users WHERE id = $1 AND role <> 'admin' RETURNING *", [userId]);
+  if (result.rows[0]) return publicUser(result.rows[0]);
+  const existing = await pool.query("SELECT role FROM users WHERE id = $1 LIMIT 1", [userId]);
+  if (existing.rows[0]?.role === "admin") throw new Error("Administrator accounts cannot be deleted here.");
+  return null;
+}
+
+export async function getAlertSettings() {
+  const result = await pool.query("SELECT setting_value, updated_at FROM system_settings WHERE setting_key = 'threat_alert_email' LIMIT 1");
+  const row = result.rows[0];
+  return {
+    alertEmail: row?.setting_value || String(process.env.DICT_ALERT_EMAIL || "").trim(),
+    updatedAt: row?.updated_at ? new Date(row.updated_at).toISOString() : null,
+  };
+}
+
+export async function updateAlertSettings(alertEmailInput, adminUserId) {
+  const alertEmail = String(alertEmailInput || "").trim().toLowerCase();
+  if (alertEmail && (alertEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alertEmail))) {
+    throw new Error("Enter a valid alert email address.");
+  }
+  const updatedAt = new Date();
+  await pool.query(`
+    INSERT INTO system_settings (setting_key, setting_value, updated_at, updated_by_user_id)
+    VALUES ('threat_alert_email', $1, $2, $3)
+    ON CONFLICT (setting_key) DO UPDATE SET
+      setting_value = EXCLUDED.setting_value,
+      updated_at = EXCLUDED.updated_at,
+      updated_by_user_id = EXCLUDED.updated_by_user_id
+  `, [alertEmail, updatedAt, adminUserId || null]);
+  return { alertEmail, updatedAt: updatedAt.toISOString() };
 }
 

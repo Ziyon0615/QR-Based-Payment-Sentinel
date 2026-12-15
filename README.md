@@ -13,6 +13,35 @@ Requirements: Node.js 22.13 or newer.
 
 Without `DATABASE_URL`, the SQLite database is created automatically at `data/qr-sentinel.db`. The `data/` directory is excluded from version control.
 
+## Google Sign-In setup
+
+1. In Google Cloud Console, create or select a project and configure its OAuth consent screen.
+2. Create an OAuth 2.0 Client ID with the **Web application** type.
+3. Add `http://localhost:3000` under **Authorized JavaScript origins**. Add the production site origin as well when deploying.
+4. Put the client ID in `.env.local` for both variables below. A client secret is not required for this Google Identity Services ID-token flow.
+
+   ```env
+   NEXT_PUBLIC_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+   GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+   ```
+
+The browser receives a signed Google credential, and the server verifies its signature, audience, expiry, and verified email before creating a QR Sentinel session. Existing password accounts are not automatically merged by email; users should sign in using the method originally associated with the account.
+
+## Email verification and risky-QR alerts
+
+Password registrations require a one-time email verification link before the account can sign in. Suspicious and malicious scans also queue observed URLs, domains, and IP addresses for administrator review and email the configured test/DICT recipient. Queued indicators remain inactive until an administrator approves them in **Threat intelligence**.
+
+The email provider uses Resend's HTTPS API. Add these values to `.env.local` for local testing and to the deployment environment for production:
+
+```env
+PUBLIC_APP_URL=http://localhost:3000
+RESEND_API_KEY=re_your_api_key
+EMAIL_FROM="QRBased Sentinel <notifications@your-verified-domain.example>"
+DICT_ALERT_EMAIL=your-test-email@example.com
+```
+
+`DICT_ALERT_EMAIL` is only the initial fallback. An administrator can change or disable the recipient from **Dashboard → DICT / test alert recipient**. No Resend key or sender credential is stored in the database or exposed in the browser. Without `RESEND_API_KEY`, registration still creates a pending account but no verification email can be delivered until the provider is configured and the user requests a new link.
+
 ## Running the system again in VS Code
 
 1. Open the `QR Sentinel` folder in Visual Studio Code.
@@ -38,6 +67,10 @@ You normally only need to run `npm install` during the first setup or after the 
 ```powershell
 npm install
 npm run dev
+
+======credentials=======
+username: qradmin
+pssword: qradmin123
 ```
 
 ## What the prototype includes
@@ -49,6 +82,10 @@ npm run dev
 - Server-side redirect inspection with private/local network blocking and a five-hop limit
 - Neon Postgres IoC store in production, with a local SQLite fallback
 - Explainable Safe (0-39), Suspicious (40-69), and Malicious (70-100) results
+- Verified-email registration and single-use, 30-minute verification links
+- Admin-controlled email reporting for suspicious and malicious QR results
+- Pending-review ingestion of risky URLs, domains, and IP addresses into the local threat-intelligence database
+- Administrator account lifecycle controls for deactivation, archiving, restoration, and password-confirmed deletion
 - Scan history, latency summaries, confusion matrix, accuracy, precision, recall, F1, FPR, and FNR
 - Optional expected labels for controlled academic evaluation
 
@@ -60,7 +97,7 @@ The application does not authorize or process payments, collect credentials, or 
 
 The Next.js deployment serves both the frontend and `/api/*` routes. Set the pooled Neon connection string as the Production `DATABASE_URL` secret in Vercel. Keep `NEXT_PUBLIC_API_URL` unset so browser requests remain same-origin and session cookies work reliably.
 
-The versioned schema is in `db/migrations/001_initial.sql`. Use a direct Neon connection for migrations; the running Vercel app should use Neon's pooled connection string.
+The versioned schema is in `db/migrations/`. Apply the migration files in numeric order, including `004_email_verification_and_alerts.sql` and `005_user_lifecycle.sql` for an existing database. Use a direct Neon connection for migrations; the running Vercel app should use Neon's pooled connection string. Set the Google and email variables in the Vercel Production environment and add the production site origin in Google Cloud Console.
 
 ## Validation
 

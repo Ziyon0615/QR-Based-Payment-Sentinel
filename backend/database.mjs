@@ -55,6 +55,9 @@ db.exec(`
     password_hash TEXT NOT NULL,
     password_salt TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user',
+    email_verified_at TEXT,
+    account_status TEXT NOT NULL DEFAULT 'active',
+    status_updated_at TEXT,
     created_at TEXT NOT NULL
   );
 
@@ -66,6 +69,22 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+  CREATE TABLE IF NOT EXISTS email_verification_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_user_id ON email_verification_tokens(user_id);
+
+  CREATE TABLE IF NOT EXISTS system_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL
+  );
 `);
 
 const userColumns = db.prepare("PRAGMA table_info(users)").all();
@@ -75,8 +94,19 @@ if (!userColumns.some((column) => column.name === "email")) {
 if (!userColumns.some((column) => column.name === "google_subject")) {
   db.exec("ALTER TABLE users ADD COLUMN google_subject TEXT");
 }
+if (!userColumns.some((column) => column.name === "email_verified_at")) {
+  db.exec("ALTER TABLE users ADD COLUMN email_verified_at TEXT");
+  db.prepare("UPDATE users SET email_verified_at = created_at WHERE role = 'admin' OR google_subject IS NOT NULL").run();
+}
+if (!userColumns.some((column) => column.name === "account_status")) {
+  db.exec("ALTER TABLE users ADD COLUMN account_status TEXT NOT NULL DEFAULT 'active'");
+}
+if (!userColumns.some((column) => column.name === "status_updated_at")) {
+  db.exec("ALTER TABLE users ADD COLUMN status_updated_at TEXT");
+}
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL");
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_subject ON users(google_subject) WHERE google_subject IS NOT NULL");
+db.exec("CREATE INDEX IF NOT EXISTS idx_users_account_status ON users(account_status)");
 
 const iocColumns = db.prepare("PRAGMA table_info(iocs)").all();
 if (!iocColumns.some((column) => column.name === "submitted_by_user_id")) {
@@ -107,16 +137,16 @@ function passwordHash(password, salt) {
   return scryptSync(password, salt, 64).toString("hex");
 }
 
-function createUserRecord(username, password, role = "user", email = null, googleSubject = null) {
+function createUserRecord(username, password, role = "user", email = null, googleSubject = null, emailVerified = false) {
   const salt = randomBytes(16).toString("hex");
-  const user = { id: randomUUID(), username, email, role, createdAt: new Date().toISOString() };
-  db.prepare("INSERT INTO users (id, username, email, google_subject, password_hash, password_salt, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-    .run(user.id, user.username, user.email, googleSubject, passwordHash(password, salt), salt, user.role, user.createdAt);
+  const user = { id: randomUUID(), username, email, role, emailVerified, accountStatus: "active", createdAt: new Date().toISOString() };
+  db.prepare("INSERT INTO users (id, username, email, google_subject, password_hash, password_salt, role, email_verified_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(user.id, user.username, user.email, googleSubject, passwordHash(password, salt), salt, user.role, emailVerified ? user.createdAt : null, user.createdAt);
   return user;
 }
 
 if (!db.prepare("SELECT id FROM users WHERE username = ?").get("qradmin")) {
-  createUserRecord("qradmin", "qradmin123", "admin");
+  createUserRecord("qradmin", "qradmin123", "admin", null, null, true);
 }
 
 const seedIoc = db.prepare(`
@@ -143,7 +173,7 @@ function safeJson(value, fallback) {
 }
 
 function publicUser(row) {
-  return row ? { id: row.id, username: row.username, email: row.email, role: row.role, createdAt: row.created_at } : null;
+  return row ? { id: row.id, username: row.username, email: row.email, role: row.role, emailVerified: Boolean(row.email_verified_at), accountStatus: row.account_status || "active", createdAt: row.created_at } : null;
 }
 
 export function registerUser(input) {
@@ -167,7 +197,41 @@ export function authenticateUser(identifierInput, passwordInput) {
   if (!row) return null;
   const supplied = Buffer.from(passwordHash(password, row.password_salt), "hex");
   const stored = Buffer.from(row.password_hash, "hex");
-  return supplied.length === stored.length && timingSafeEqual(supplied, stored) ? publicUser(row) : null;
+  if (supplied.length !== stored.length || !timingSafeEqual(supplied, stored)) return null;
+  if ((row.account_status || "active") !== "active") throw new Error(`This account is ${row.account_status}. Contact an administrator.`);
+  if (!row.email_verified_at) throw new Error("Verify your email address before signing in.");
+  return publicUser(row);
+}
+
+export function createEmailVerificationToken(userId) {
+  db.prepare("DELETE FROM email_verification_tokens WHERE user_id = ? OR expires_at <= ?").run(userId, new Date().toISOString());
+  const token = randomBytes(32).toString("hex");
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const createdAt = new Date();
+  const expiresAt = new Date(createdAt.getTime() + 30 * 60 * 1000);
+  db.prepare("INSERT INTO email_verification_tokens (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+    .run(tokenHash, userId, createdAt.toISOString(), expiresAt.toISOString());
+  return { token, expiresAt };
+}
+
+export function getUserForVerificationEmail(emailInput) {
+  const email = String(emailInput || "").trim().toLowerCase();
+  const row = db.prepare("SELECT * FROM users WHERE email = ? LIMIT 1").get(email);
+  return row && !row.email_verified_at ? publicUser(row) : null;
+}
+
+export function verifyEmailToken(token) {
+  const tokenHash = createHash("sha256").update(String(token || "")).digest("hex");
+  const row = db.prepare(`
+    SELECT users.* FROM email_verification_tokens
+    JOIN users ON users.id = email_verification_tokens.user_id
+    WHERE email_verification_tokens.token_hash = ? AND email_verification_tokens.expires_at > ?
+  `).get(tokenHash, new Date().toISOString());
+  if (!row) return null;
+  const verifiedAt = new Date().toISOString();
+  db.prepare("UPDATE users SET email_verified_at = ? WHERE id = ?").run(verifiedAt, row.id);
+  db.prepare("DELETE FROM email_verification_tokens WHERE user_id = ?").run(row.id);
+  return publicUser({ ...row, email_verified_at: verifiedAt });
 }
 
 function availableUsername(email) {
@@ -188,7 +252,10 @@ export function authenticateGoogleUser(profile) {
   if (!email || email.length > 254) throw new Error("Google did not provide a valid email address.");
 
   const googleUser = db.prepare("SELECT * FROM users WHERE google_subject = ?").get(subject);
-  if (googleUser) return publicUser(googleUser);
+  if (googleUser) {
+    if ((googleUser.account_status || "active") !== "active") throw new Error(`This account is ${googleUser.account_status}. Contact an administrator.`);
+    return publicUser(googleUser);
+  }
 
   const emailUser = db.prepare("SELECT * FROM users WHERE email = ?").get(email);
   if (emailUser) {
@@ -198,10 +265,12 @@ export function authenticateGoogleUser(profile) {
   }
 
   const username = availableUsername(email);
-  return createUserRecord(username, randomBytes(32).toString("hex"), "user", email, subject);
+  return createUserRecord(username, randomBytes(32).toString("hex"), "user", email, subject, true);
 }
 
 export function createSession(userId) {
+  const account = db.prepare("SELECT account_status FROM users WHERE id = ?").get(userId);
+  if (!account || account.account_status !== "active") throw new Error("This account is not active. Contact an administrator.");
   db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(new Date().toISOString());
   const token = randomBytes(32).toString("hex");
   const tokenHash = createHash("sha256").update(token).digest("hex");
@@ -218,7 +287,7 @@ export function getSessionUser(token) {
   const row = db.prepare(`
     SELECT users.* FROM sessions
     JOIN users ON users.id = sessions.user_id
-    WHERE sessions.token_hash = ? AND sessions.expires_at > ?
+    WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND users.account_status = 'active'
   `).get(tokenHash, new Date().toISOString());
   return publicUser(row);
 }
@@ -419,7 +488,7 @@ export function getStats(userId = null) {
   if (!userId) {
     const userSummary = db.prepare(`
       SELECT COUNT(*) total_users,
-        SUM(CASE WHEN EXISTS (SELECT 1 FROM scans WHERE scans.user_id = users.id) THEN 1 ELSE 0 END) active_users
+        SUM(CASE WHEN users.account_status = 'active' AND EXISTS (SELECT 1 FROM scans WHERE scans.user_id = users.id) THEN 1 ELSE 0 END) active_users
       FROM users WHERE role = 'user'
     `).get();
     const today = new Date();
@@ -479,20 +548,23 @@ export function listActivity(limit = 100, userId = null) {
 
 export function listUsers() {
   return db.prepare(`
-    SELECT users.id, users.username, users.email, users.role, users.created_at,
+    SELECT users.id, users.username, users.email, users.role, users.email_verified_at, users.account_status, users.status_updated_at, users.created_at,
       COUNT(scans.id) scan_count,
       SUM(CASE WHEN scans.classification = 'Safe' THEN 1 ELSE 0 END) safe_count,
       SUM(CASE WHEN scans.classification IN ('Suspicious', 'Malicious') THEN 1 ELSE 0 END) risky_count,
       MAX(scans.created_at) last_scan_at,
       (SELECT MAX(audit_logs.created_at) FROM audit_logs WHERE audit_logs.user_id = users.id) last_activity_at
     FROM users LEFT JOIN scans ON scans.user_id = users.id
-    GROUP BY users.id, users.username, users.email, users.role, users.created_at
+    GROUP BY users.id, users.username, users.email, users.role, users.email_verified_at, users.account_status, users.status_updated_at, users.created_at
     ORDER BY users.created_at DESC
   `).all().map((row) => ({
     id: row.id,
     username: row.username,
     email: row.email,
     role: row.role,
+    emailVerified: Boolean(row.email_verified_at),
+    accountStatus: row.account_status || "active",
+    statusUpdatedAt: row.status_updated_at,
     createdAt: row.created_at,
     scanCount: row.scan_count || 0,
     safeCount: row.safe_count || 0,
@@ -500,4 +572,48 @@ export function listUsers() {
     lastScanAt: row.last_scan_at,
     lastActivityAt: row.last_activity_at,
   }));
+}
+
+export function updateUserStatus(userId, status) {
+  if (!["active", "deactivated", "archived"].includes(status)) throw new Error("Invalid account status.");
+  const existing = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
+  if (!existing) return null;
+  if (existing.role === "admin") throw new Error("Administrator accounts cannot be managed here.");
+  const updatedAt = new Date().toISOString();
+  db.prepare("UPDATE users SET account_status = ?, status_updated_at = ? WHERE id = ?").run(status, updatedAt, userId);
+  if (status !== "active") db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+  return publicUser({ ...existing, account_status: status, status_updated_at: updatedAt });
+}
+
+export function deleteUserAccount(userId) {
+  const existing = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
+  if (!existing) return null;
+  if (existing.role === "admin") throw new Error("Administrator accounts cannot be deleted here.");
+  db.prepare("DELETE FROM users WHERE id = ?").run(userId);
+  return publicUser(existing);
+}
+
+export function getAlertSettings() {
+  const row = db.prepare("SELECT setting_value, updated_at FROM system_settings WHERE setting_key = 'threat_alert_email'").get();
+  return {
+    alertEmail: row?.setting_value || String(process.env.DICT_ALERT_EMAIL || "").trim(),
+    updatedAt: row?.updated_at || null,
+  };
+}
+
+export function updateAlertSettings(alertEmailInput, adminUserId) {
+  const alertEmail = String(alertEmailInput || "").trim().toLowerCase();
+  if (alertEmail && (alertEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alertEmail))) {
+    throw new Error("Enter a valid alert email address.");
+  }
+  const updatedAt = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO system_settings (setting_key, setting_value, updated_at, updated_by_user_id)
+    VALUES ('threat_alert_email', ?, ?, ?)
+    ON CONFLICT(setting_key) DO UPDATE SET
+      setting_value = excluded.setting_value,
+      updated_at = excluded.updated_at,
+      updated_by_user_id = excluded.updated_by_user_id
+  `).run(alertEmail, updatedAt, adminUserId || null);
+  return { alertEmail, updatedAt };
 }

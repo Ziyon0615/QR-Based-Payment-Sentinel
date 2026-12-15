@@ -46,12 +46,16 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   password_salt TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'user',
+  email_verified_at TIMESTAMPTZ,
+  account_status TEXT NOT NULL DEFAULT 'active' CHECK (account_status IN ('active', 'deactivated', 'archived')),
+  status_updated_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(lower(username));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users(lower(email)) WHERE email IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_subject ON users(google_subject) WHERE google_subject IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_users_account_status ON users(account_status);
 
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
@@ -61,6 +65,22 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS email_verification_tokens (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_user_id ON email_verification_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS system_settings (
+  setting_key TEXT PRIMARY KEY,
+  setting_value TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  updated_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL
+);
 
 ALTER TABLE scans ADD COLUMN IF NOT EXISTS user_id TEXT REFERENCES users(id) ON DELETE SET NULL;
 DO $$ BEGIN
@@ -81,7 +101,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created_at ON audit_logs(user_id, created_at DESC);
 
-INSERT INTO users (id, username, email, password_hash, password_salt, role, created_at)
+INSERT INTO users (id, username, email, password_hash, password_salt, role, email_verified_at, created_at)
 VALUES (
   '832a2ddf-9a0b-49e0-a722-3665fc84e073',
   'qradmin',
@@ -89,6 +109,7 @@ VALUES (
   '9cc4adbf9eb862c35d37978b37fed7abba7cbbc194891442c9558bbdf7abe13eb4e194dd76d035fd5127e1ab0f8c6ff7e4cb14dbe91124b1e360ace2a7dba3cd',
   'c3418ee69d04adf3823a75e3bd8541c7',
   'admin',
+  NOW(),
   NOW()
 )
 ON CONFLICT DO NOTHING;

@@ -503,6 +503,7 @@ textarea:focus, input:focus, select:focus { outline: 3px solid rgba(41,169,130,.
 .account-status { width: fit-content; padding: 6px 8px; border-radius: 999px; background: var(--green-soft); color: var(--green); font-size: 7px; font-weight: 900; text-transform: uppercase; }
 .account-status.deactivated { background: var(--amber-soft); color: #995f13; }
 .account-status.archived { background: #dce3e5; color: #667773; }
+.account-status.pending { background: var(--amber-soft); color: #995f13; }
 .user-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .user-actions button { padding: 6px 7px; border-radius: 7px; }
 .user-actions button:hover { box-shadow: var(--raised-sm); }

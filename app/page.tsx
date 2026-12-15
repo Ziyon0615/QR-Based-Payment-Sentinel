@@ -39,7 +39,7 @@ type Scan = {
 type Stats = {
   total: number; safe: number; suspicious: number; malicious: number; meanLatencyMs: number; p95LatencyMs: number;
   admin?: {
-    totalUsers: number; activeUsers: number; scansToday: number; scansLast7Days: number; averageScansPerUser: number;
+    totalUsers: number; pendingUsers: number; activeUsers: number; scansToday: number; scansLast7Days: number; averageScansPerUser: number;
     dailyScans: { day: string; total: number }[];
     topUsers: { id: string; username: string; total: number }[];
   };
@@ -623,7 +623,7 @@ function Dashboard({ user, stats, history, users, activity, selectedUserId, onSe
     <div className="page-title"><div><p className="eyebrow">{isAdmin ? "ADMIN CONTROL CENTER" : "YOUR SECURITY ACTIVITY"}</p><h1>{isAdmin ? "System analytics" : "Your dashboard"}</h1><p>{isAdmin ? "Review every user, security scan, and account action across the platform." : "Track only your own QR scans, classifications, and recent account activity."}</p></div><button className="primary-action" onClick={onOpenScanner}>Scan a QR code</button></div>
     <div className="dashboard-kpis">
       <Metric label={isAdmin ? "All scans" : "Your scans"} value={stats.total} />
-      {isAdmin ? <><Metric label="Registered users" value={admin?.totalUsers || 0} /><Metric label="Active scanners" value={admin?.activeUsers || 0} tone="safe" /><Metric label="Scans today" value={admin?.scansToday || 0} /><Metric label="Risky results" value={stats.suspicious + stats.malicious} tone="suspicious" /><Metric label="Average latency" value={`${stats.meanLatencyMs.toFixed(0)} ms`} /></> : <><Metric label="Safe rate" value={percentage(stats.safe, stats.total)} tone="safe" /><Metric label="Safe" value={stats.safe} tone="safe" /><Metric label="Suspicious" value={stats.suspicious} tone="suspicious" /><Metric label="Malicious" value={stats.malicious} tone="malicious" /><Metric label="Average latency" value={`${stats.meanLatencyMs.toFixed(0)} ms`} /></>}
+      {isAdmin ? <><Metric label="Verified users" value={admin?.totalUsers || 0} /><Metric label="Pending verification" value={admin?.pendingUsers || 0} tone="suspicious" /><Metric label="Active scanners" value={admin?.activeUsers || 0} tone="safe" /><Metric label="Scans today" value={admin?.scansToday || 0} /><Metric label="Risky results" value={stats.suspicious + stats.malicious} tone="suspicious" /></> : <><Metric label="Safe rate" value={percentage(stats.safe, stats.total)} tone="safe" /><Metric label="Safe" value={stats.safe} tone="safe" /><Metric label="Suspicious" value={stats.suspicious} tone="suspicious" /><Metric label="Malicious" value={stats.malicious} tone="malicious" /><Metric label="Average latency" value={`${stats.meanLatencyMs.toFixed(0)} ms`} /></>}
     </div>
     <div className="dashboard-grid">
       <section className="panel analytics-panel"><div className="panel-title"><div><p className="eyebrow">RISK DISTRIBUTION</p><h2>{isAdmin ? "Platform classifications" : "Your classifications"}</h2></div></div><div className="distribution-list"><div><span><b>Safe</b><small>{stats.safe} scans</small></span><i><em className="safe" style={{ width: percentage(stats.safe, stats.total) }} /></i><strong>{percentage(stats.safe, stats.total)}</strong></div><div><span><b>Suspicious</b><small>{stats.suspicious} scans</small></span><i><em className="suspicious" style={{ width: percentage(stats.suspicious, stats.total) }} /></i><strong>{percentage(stats.suspicious, stats.total)}</strong></div><div><span><b>Malicious</b><small>{stats.malicious} scans</small></span><i><em className="malicious" style={{ width: percentage(stats.malicious, stats.total) }} /></i><strong>{percentage(stats.malicious, stats.total)}</strong></div></div></section>
@@ -698,15 +698,16 @@ function UserDirectory({ users, selectedUserId, onSelectUser, onUsersChanged }: 
         <div className="user-table-head"><span>User</span><span>Status</span><span>Scans</span><span>Safe</span><span>Risky</span><span>Last activity</span><span>Actions</span></div>
         {users.map((item) => {
           const pending = busyAction?.id === item.id;
+          const displayStatus = item.role !== "admin" && !item.emailVerified && item.accountStatus === "active" ? "pending" : (item.accountStatus || "active");
           return <div className={selectedUserId === item.id ? "selected" : ""} key={item.id}>
             <span className="user-identity"><b>{item.username.slice(0, 1).toUpperCase()}</b><span><strong>{item.username}</strong><small>{item.email || item.role} · {item.emailVerified || item.role === "admin" ? "verified" : "pending verification"}</small></span></span>
-            <span className={`account-status ${item.accountStatus || "active"}`}>{item.accountStatus || "active"}</span>
+            <span className={`account-status ${displayStatus}`}>{displayStatus === "pending" ? "pending verification" : displayStatus}</span>
             <span>{item.scanCount}</span><span>{item.safeCount}</span><span>{item.riskyCount}</span>
             <span>{item.lastActivityAt ? new Date(item.lastActivityAt).toLocaleString() : "No activity"}</span>
             <span className="user-actions">
               <button onClick={() => onSelectUser(item.id)}>Activity</button>
               {item.role === "admin" ? <small>Protected</small> : <>
-                {item.accountStatus === "active" && <button className="deactivate" disabled={pending} onClick={() => void changeStatus(item, "deactivate")}>Deactivate</button>}
+                {item.emailVerified && item.accountStatus === "active" && <button className="deactivate" disabled={pending} onClick={() => void changeStatus(item, "deactivate")}>Deactivate</button>}
                 {item.accountStatus === "deactivated" && <button className="activate" disabled={pending} onClick={() => void changeStatus(item, "activate")}>Activate</button>}
                 {item.accountStatus !== "archived" && <button className="archive" disabled={pending} onClick={() => void changeStatus(item, "archive")}>Archive</button>}
                 {item.accountStatus === "archived" && <button className="activate" disabled={pending} onClick={() => void changeStatus(item, "restore")}>Restore</button>}
@@ -731,7 +732,7 @@ function UserDirectory({ users, selectedUserId, onSelectUser, onUsersChanged }: 
 
 function AlertSettingsPanel() {
   const [alertEmail, setAlertEmail] = useState("");
-  const [savedEmail, setSavedEmail] = useState("");
+  const [emailConfigured, setEmailConfigured] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(true);
 
@@ -740,7 +741,7 @@ function AlertSettingsPanel() {
     void apiFetch("/api/admin/alert-settings").then(async (response) => {
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || "Alert settings could not be loaded.");
-      if (active) { setAlertEmail(body.alertEmail || ""); setSavedEmail(body.alertEmail || ""); }
+      if (active) { setAlertEmail(body.alertEmail || ""); setEmailConfigured(Boolean(body.emailConfigured)); }
     }).catch((error) => { if (active) setMessage(error instanceof Error ? error.message : "Alert settings could not be loaded."); })
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
@@ -754,15 +755,18 @@ function AlertSettingsPanel() {
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || "Alert settings could not be saved.");
-      setAlertEmail(body.alertEmail || ""); setSavedEmail(body.alertEmail || "");
-      setMessage(body.alertEmail ? "Threat alerts will be sent to this address." : "Threat-alert emails are disabled until an address is entered.");
+      setAlertEmail(body.alertEmail || ""); setEmailConfigured(Boolean(body.emailConfigured));
+      setMessage(!body.emailConfigured
+        ? "Recipient saved, but the email provider is not configured on the server. Verification and threat-alert emails cannot be sent yet."
+        : body.alertEmail ? "Threat alerts will be sent to this address." : "Threat-alert emails are disabled until an address is entered.");
     } catch (error) { setMessage(error instanceof Error ? error.message : "Alert settings could not be saved."); }
     finally { setBusy(false); }
   }
 
   return <section className="panel alert-settings-panel">
-    <div className="panel-title"><div><p className="eyebrow">EMAIL REPORTING</p><h2>DICT / test alert recipient</h2></div><span>{savedEmail ? "Configured" : "Not configured"}</span></div>
+    <div className="panel-title"><div><p className="eyebrow">EMAIL REPORTING</p><h2>DICT / test alert recipient</h2></div><span>{emailConfigured ? "Provider ready" : "Provider missing"}</span></div>
     <p>Suspicious and malicious QR results are emailed here. Detected links enter the pending intelligence list and require administrator approval.</p>
+    {!emailConfigured && <p className="form-message" role="alert">Email delivery is unavailable. Configure RESEND_API_KEY and EMAIL_FROM in the deployment before accepting registrations.</p>}
     <form onSubmit={save}><label>Recipient email<input type="email" maxLength={254} value={alertEmail} onChange={(event) => setAlertEmail(event.target.value)} placeholder="your-test-email@example.com" /></label><button className="primary-action" disabled={busy}>{busy ? "Saving…" : "Save recipient"}</button></form>
     {message && <p className="form-message" role="status">{message}</p>}
   </section>;

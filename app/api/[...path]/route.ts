@@ -120,12 +120,13 @@ async function handle(request: Request) {
     }
     if (request.method === "POST" && url.pathname === "/api/auth/register") {
       if (!allowLoginAttempt(request)) return json(429, { error: "Too many registration attempts. Try again in a few minutes." });
+      if (!isEmailConfigured()) return json(503, { error: "Registration is temporarily unavailable because email verification is not configured. Please contact the administrator." });
       const input = await readJson(request);
       const user = await registerUser(input);
       const verification = await createEmailVerificationToken(user.id);
       const delivery = await deliverVerificationEmail({ user, token: verification.token, appUrl: publicAppUrl(request) });
       await logActivity(user.id, "registration_pending", { emailSent: Boolean(delivery.sent) });
-      return json(201, { verificationRequired: true, email: user.email, emailSent: Boolean(delivery.sent) });
+      return json(202, { verificationRequired: true, registrationPending: true, email: user.email, emailSent: Boolean(delivery.sent) });
     }
     if (request.method === "POST" && url.pathname === "/api/auth/verify") {
       const input = await readJson(request);
@@ -196,12 +197,12 @@ async function handle(request: Request) {
     }
     if (url.pathname === "/api/admin/alert-settings") {
       if (user.role !== "admin") return json(403, { error: "Administrator access required." });
-      if (request.method === "GET") return json(200, await getAlertSettings());
+      if (request.method === "GET") return json(200, { ...(await getAlertSettings()), emailConfigured: isEmailConfigured() });
       if (request.method === "PATCH") {
         const input = await readJson(request);
         const settings = await updateAlertSettings(input.alertEmail, user.id);
         await logActivity(user.id, "alert_email_updated", { alertEmail: settings.alertEmail });
-        return json(200, settings);
+        return json(200, { ...settings, emailConfigured: isEmailConfigured() });
       }
     }
     if (request.method === "GET" && url.pathname === "/api/activity") {

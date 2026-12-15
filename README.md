@@ -40,7 +40,7 @@ EMAIL_FROM="QRBased Sentinel <notifications@your-verified-domain.example>"
 DICT_ALERT_EMAIL=your-test-email@example.com
 ```
 
-`DICT_ALERT_EMAIL` is only the initial fallback. An administrator can change or disable the recipient from **Dashboard → DICT / test alert recipient**. No Resend key or sender credential is stored in the database or exposed in the browser. Without `RESEND_API_KEY`, registration still creates a pending account but no verification email can be delivered until the provider is configured and the user requests a new link.
+`DICT_ALERT_EMAIL` is only the initial fallback. An administrator can change or disable the recipient from **Dashboard → DICT / test alert recipient**. No Resend key or sender credential is stored in the database or exposed in the browser. Without `RESEND_API_KEY`, new registration attempts are rejected so the system does not create accounts that cannot receive a verification link. Existing pending accounts can request a new link after the provider is configured.
 
 ## Running the system again in VS Code
 

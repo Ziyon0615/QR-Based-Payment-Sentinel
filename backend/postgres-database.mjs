@@ -392,8 +392,9 @@ export async function getStats(userId = null) {
   if (!userId) {
     const [usersResult, todayResult, dailyResult, topUsersResult] = await Promise.all([
       pool.query(`
-        SELECT COUNT(*)::int total_users,
-          COUNT(*) FILTER (WHERE users.account_status = 'active' AND EXISTS (SELECT 1 FROM scans WHERE scans.user_id = users.id))::int active_users
+        SELECT COUNT(*) FILTER (WHERE users.email_verified_at IS NOT NULL)::int total_users,
+          COUNT(*) FILTER (WHERE users.email_verified_at IS NULL AND users.account_status = 'active')::int pending_users,
+          COUNT(*) FILTER (WHERE users.email_verified_at IS NOT NULL AND users.account_status = 'active' AND EXISTS (SELECT 1 FROM scans WHERE scans.user_id = users.id))::int active_users
         FROM users WHERE role = 'user'
       `),
       pool.query("SELECT COUNT(*)::int total FROM scans WHERE created_at >= date_trunc('day', NOW())"),
@@ -406,7 +407,7 @@ export async function getStats(userId = null) {
       pool.query(`
         SELECT users.id, users.username, COUNT(scans.id)::int total
         FROM users LEFT JOIN scans ON scans.user_id = users.id
-        WHERE users.role = 'user'
+        WHERE users.role = 'user' AND users.email_verified_at IS NOT NULL
         GROUP BY users.id, users.username
         ORDER BY total DESC, users.username ASC LIMIT 5
       `),
@@ -415,6 +416,7 @@ export async function getStats(userId = null) {
     const dailyScans = dailyResult.rows;
     stats.admin = {
       totalUsers: userSummary.total_users || 0,
+      pendingUsers: userSummary.pending_users || 0,
       activeUsers: userSummary.active_users || 0,
       scansToday: todayResult.rows[0].total || 0,
       scansLast7Days: dailyScans.reduce((sum, item) => sum + item.total, 0),

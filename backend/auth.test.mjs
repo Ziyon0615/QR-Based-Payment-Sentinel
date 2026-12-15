@@ -84,9 +84,10 @@ test("protects application data and supports login, registration, and logout", a
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ email: "new_user@example.com", password: "secure-pass-123" }),
   });
-  assert.equal(registration.status, 201);
+  assert.equal(registration.status, 202);
   const registrationBody = await registration.json();
   assert.equal(registrationBody.verificationRequired, true);
+  assert.equal(registrationBody.registrationPending, true);
   assert.equal(registrationBody.emailSent, true);
   assert.equal(registration.headers.get("set-cookie"), null);
 
@@ -327,7 +328,13 @@ test("protects application data and supports login, registration, and logout", a
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ username: "valid_user", email: "user@example.com", password: "secure-pass-123" }),
   });
-  assert.equal(nonGmailAddress.status, 201);
+  assert.equal(nonGmailAddress.status, 202);
+
+  const statsWithPendingRegistration = await fetch(`${api.baseUrl}/api/stats`, { headers: { cookie: adminCookie } });
+  assert.equal(statsWithPendingRegistration.status, 200);
+  const statsWithPendingRegistrationBody = await statsWithPendingRegistration.json();
+  assert.equal(statsWithPendingRegistrationBody.admin.totalUsers, 1);
+  assert.equal(statsWithPendingRegistrationBody.admin.pendingUsers, 1);
 
   const invalidUsernameCharacters = await fetch(`${api.baseUrl}/api/auth/register`, {
     method: "POST",

@@ -487,8 +487,9 @@ export function getStats(userId = null) {
   };
   if (!userId) {
     const userSummary = db.prepare(`
-      SELECT COUNT(*) total_users,
-        SUM(CASE WHEN users.account_status = 'active' AND EXISTS (SELECT 1 FROM scans WHERE scans.user_id = users.id) THEN 1 ELSE 0 END) active_users
+      SELECT SUM(CASE WHEN users.email_verified_at IS NOT NULL THEN 1 ELSE 0 END) total_users,
+        SUM(CASE WHEN users.email_verified_at IS NULL AND users.account_status = 'active' THEN 1 ELSE 0 END) pending_users,
+        SUM(CASE WHEN users.email_verified_at IS NOT NULL AND users.account_status = 'active' AND EXISTS (SELECT 1 FROM scans WHERE scans.user_id = users.id) THEN 1 ELSE 0 END) active_users
       FROM users WHERE role = 'user'
     `).get();
     const today = new Date();
@@ -506,12 +507,13 @@ export function getStats(userId = null) {
     const topUsers = db.prepare(`
       SELECT users.id, users.username, COUNT(scans.id) total
       FROM users LEFT JOIN scans ON scans.user_id = users.id
-      WHERE users.role = 'user'
+      WHERE users.role = 'user' AND users.email_verified_at IS NOT NULL
       GROUP BY users.id, users.username
       ORDER BY total DESC, users.username ASC LIMIT 5
     `).all();
     stats.admin = {
       totalUsers: userSummary.total_users || 0,
+      pendingUsers: userSummary.pending_users || 0,
       activeUsers: userSummary.active_users || 0,
       scansToday: db.prepare("SELECT COUNT(*) total FROM scans WHERE created_at >= ?").get(today.toISOString()).total,
       scansLast7Days: dailyScans.reduce((sum, item) => sum + item.total, 0),

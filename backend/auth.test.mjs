@@ -5,10 +5,10 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-async function startApi() {
+async function startApi({ brokenEmailCapture = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "qr-sentinel-auth-"));
   const port = 18000 + Math.floor(Math.random() * 1000);
-  const emailCapturePath = join(directory, "emails.jsonl");
+  const emailCapturePath = brokenEmailCapture ? directory : join(directory, "emails.jsonl");
   const child = spawn(process.execPath, ["backend/server.mjs"], {
     cwd: process.cwd(),
     env: { ...process.env, NODE_ENV: "test", PORT: String(port), DATABASE_PATH: join(directory, "test.db"), EMAIL_TEST_CAPTURE_PATH: emailCapturePath, PUBLIC_APP_URL: "http://localhost:3000" },
@@ -28,6 +28,30 @@ async function startApi() {
   await rm(directory, { recursive: true, force: true });
   throw new Error("API did not start in time.");
 }
+
+test("rejects registration and removes the pending account when verification delivery fails", async (context) => {
+  const api = await startApi({ brokenEmailCapture: true });
+  context.after(async () => {
+    api.child.kill();
+    await new Promise((resolve) => api.child.once("exit", resolve));
+    await rm(api.directory, { recursive: true, force: true });
+  });
+
+  async function attemptRegistration() {
+    return fetch(`${api.baseUrl}/api/auth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "delivery-test@gmail.com", password: "secure-pass-123" }),
+    });
+  }
+
+  const failedRegistration = await attemptRegistration();
+  assert.equal(failedRegistration.status, 503);
+  assert.match((await failedRegistration.json()).error, /verification email could not be delivered/i);
+
+  const retry = await attemptRegistration();
+  assert.equal(retry.status, 503, "the failed account should be removed so the same email can retry");
+});
 
 test("protects application data and supports login, registration, and logout", async (context) => {
   const api = await startApi();

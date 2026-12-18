@@ -125,6 +125,11 @@ async function handle(request: Request) {
       const user = await registerUser(input);
       const verification = await createEmailVerificationToken(user.id);
       const delivery = await deliverVerificationEmail({ user, token: verification.token, appUrl: publicAppUrl(request) });
+      if (!delivery.sent) {
+        await deleteUserAccount(user.id);
+        console.error(`Registration email delivery failed (${delivery.reason || "unknown"}) for user ${user.id}.`);
+        return json(503, { error: "Your account could not be created because the verification email could not be delivered. Please try again later or contact the administrator." });
+      }
       await logActivity(user.id, "registration_pending", { emailSent: Boolean(delivery.sent) });
       return json(202, { verificationRequired: true, registrationPending: true, email: user.email, emailSent: Boolean(delivery.sent) });
     }
@@ -147,6 +152,10 @@ async function handle(request: Request) {
         const delivery = await deliverVerificationEmail({ user: pendingUser, token: verification.token, appUrl: publicAppUrl(request) });
         emailSent = Boolean(delivery.sent);
         await logActivity(pendingUser.id, "verification_resent", { emailSent });
+        if (!emailSent) {
+          console.error(`Verification email resend failed (${delivery.reason || "unknown"}) for user ${pendingUser.id}.`);
+          return json(503, { error: "The verification email could not be delivered. Please try again later or contact the administrator." });
+        }
       }
       return json(200, { ok: true, deliveryConfigured: isEmailConfigured(), message: "If that unverified account exists, a new verification email has been requested." });
     }

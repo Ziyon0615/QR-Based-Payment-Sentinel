@@ -12,14 +12,14 @@ function escapeHtml(value) {
 function emailConfiguration() {
   return {
     apiKey: String(process.env.RESEND_API_KEY || "").trim(),
-    from: String(process.env.EMAIL_FROM || "QRBased Sentinel <onboarding@resend.dev>").trim(),
+    from: String(process.env.EMAIL_FROM || "").trim(),
     capturePath: process.env.NODE_ENV === "test" ? String(process.env.EMAIL_TEST_CAPTURE_PATH || "").trim() : "",
   };
 }
 
 export function isEmailConfigured() {
-  const { apiKey, capturePath } = emailConfiguration();
-  return Boolean(apiKey || capturePath);
+  const { apiKey, from, capturePath } = emailConfiguration();
+  return Boolean(capturePath || (apiKey && from));
 }
 
 export async function sendEmail({ to, subject, html, text }) {
@@ -32,6 +32,7 @@ export async function sendEmail({ to, subject, html, text }) {
     return { sent: true, provider: "test-capture" };
   }
   if (!config.apiKey) return { sent: false, reason: "email_provider_not_configured" };
+  if (!config.from) return { sent: false, reason: "email_sender_not_configured" };
 
   const response = await fetch("https://api.resend.com/emails", {
     method: "POST",

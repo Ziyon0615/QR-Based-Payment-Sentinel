@@ -31,7 +31,7 @@ The browser receives a signed Google credential, and the server verifies its sig
 
 Password registrations require a one-time email verification link before the account can sign in. Suspicious and malicious scans also queue observed URLs, domains, and IP addresses for administrator review and email the configured test/DICT recipient. Queued indicators remain inactive until an administrator approves them in **Threat intelligence**.
 
-The email provider uses Resend's HTTPS API. Add these values to `.env.local` for local testing and to the deployment environment for production:
+Email delivery supports Resend's HTTPS API or Gmail SMTP. For Resend, add these values to `.env.local` for local testing and to the deployment environment for production:
 
 ```env
 PUBLIC_APP_URL=http://localhost:3000
@@ -40,7 +40,9 @@ EMAIL_FROM="QRBased Sentinel <notifications@your-verified-domain.example>"
 DICT_ALERT_EMAIL=your-test-email@example.com
 ```
 
-`EMAIL_FROM` must use a sender address on a domain verified in the same Resend account; Resend's `onboarding@resend.dev` test sender cannot deliver to arbitrary new users. `DICT_ALERT_EMAIL` is only the initial fallback. An administrator can change or disable the recipient from **Dashboard → DICT / test alert recipient**. No Resend key or sender credential is stored in the database or exposed in the browser. Without both `RESEND_API_KEY` and `EMAIL_FROM`, new registration attempts are rejected. If the provider rejects a verification message, registration is rolled back so the user can retry instead of being left with an unusable pending account. Existing pending accounts can request a new link after the provider is configured.
+`EMAIL_FROM` must use a sender address on a domain verified in the same Resend account; Resend's `onboarding@resend.dev` test sender cannot deliver to arbitrary new users. `DICT_ALERT_EMAIL` is only the initial fallback. An administrator can change or disable the recipient from **Dashboard → DICT / test alert recipient**. No email credential is stored in the database or exposed in the browser. Registration is rejected unless either Resend or Gmail SMTP is fully configured. If the provider rejects a verification message, registration is rolled back so the user can retry instead of being left with an unusable pending account. Existing pending accounts can request a new link after the provider is configured.
+
+For a free prototype without a custom domain, Gmail SMTP is also supported. Turn on Google 2-Step Verification, create a dedicated App Password, and set `GMAIL_USER` and `GMAIL_APP_PASSWORD` in the deployment. Do not use or store the Gmail account's normal password. When both Gmail and Resend are configured, Resend is used first.
 
 ## Running the system again in VS Code
 

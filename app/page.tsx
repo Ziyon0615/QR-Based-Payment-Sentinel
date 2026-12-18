@@ -766,7 +766,7 @@ function AlertSettingsPanel() {
   return <section className="panel alert-settings-panel">
     <div className="panel-title"><div><p className="eyebrow">EMAIL REPORTING</p><h2>DICT / test alert recipient</h2></div><span>{emailConfigured ? "Provider ready" : "Provider missing"}</span></div>
     <p>Suspicious and malicious QR results are emailed here. Detected links enter the pending intelligence list and require administrator approval.</p>
-    {!emailConfigured && <p className="form-message" role="alert">Email delivery is unavailable. Configure RESEND_API_KEY and EMAIL_FROM in the deployment before accepting registrations.</p>}
+    {!emailConfigured && <p className="form-message" role="alert">Email delivery is unavailable. Configure either Resend or Gmail SMTP credentials in the deployment before accepting registrations.</p>}
     <form onSubmit={save}><label>Recipient email<input type="email" maxLength={254} value={alertEmail} onChange={(event) => setAlertEmail(event.target.value)} placeholder="your-test-email@example.com" /></label><button className="primary-action" disabled={busy}>{busy ? "Saving…" : "Save recipient"}</button></form>
     {message && <p className="form-message" role="status">{message}</p>}
   </section>;

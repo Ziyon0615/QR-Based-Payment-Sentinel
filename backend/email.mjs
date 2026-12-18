@@ -1,4 +1,5 @@
 import { appendFile } from "node:fs/promises";
+import nodemailer from "nodemailer";
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -13,13 +14,15 @@ function emailConfiguration() {
   return {
     apiKey: String(process.env.RESEND_API_KEY || "").trim(),
     from: String(process.env.EMAIL_FROM || "").trim(),
+    gmailUser: String(process.env.GMAIL_USER || "").trim().toLowerCase(),
+    gmailAppPassword: String(process.env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, ""),
     capturePath: process.env.NODE_ENV === "test" ? String(process.env.EMAIL_TEST_CAPTURE_PATH || "").trim() : "",
   };
 }
 
 export function isEmailConfigured() {
-  const { apiKey, from, capturePath } = emailConfiguration();
-  return Boolean(capturePath || (apiKey && from));
+  const { apiKey, from, gmailUser, gmailAppPassword, capturePath } = emailConfiguration();
+  return Boolean(capturePath || (apiKey && from) || (gmailUser && gmailAppPassword));
 }
 
 export async function sendEmail({ to, subject, html, text }) {
@@ -31,24 +34,46 @@ export async function sendEmail({ to, subject, html, text }) {
     await appendFile(config.capturePath, `${JSON.stringify({ to: recipient, subject, html, text })}\n`, "utf8");
     return { sent: true, provider: "test-capture" };
   }
-  if (!config.apiKey) return { sent: false, reason: "email_provider_not_configured" };
-  if (!config.from) return { sent: false, reason: "email_sender_not_configured" };
-
-  const response = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${config.apiKey}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ from: config.from, to: [recipient], subject, html, text }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) {
-    const detail = (await response.text()).slice(0, 500);
-    throw new Error(`Email provider rejected the message (${response.status}): ${detail}`);
+  if (config.apiKey && config.from) {
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${config.apiKey}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ from: config.from, to: [recipient], subject, html, text }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      const detail = (await response.text()).slice(0, 500);
+      throw new Error(`Email provider rejected the message (${response.status}): ${detail}`);
+    }
+    const result = await response.json();
+    return { sent: true, provider: "resend", id: result.id };
   }
-  const result = await response.json();
-  return { sent: true, provider: "resend", id: result.id };
+
+  if (config.gmailUser && config.gmailAppPassword) {
+    const transport = nodemailer.createTransport({
+      service: "gmail",
+      auth: { user: config.gmailUser, pass: config.gmailAppPassword },
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
+    });
+    const result = await transport.sendMail({
+      from: config.from || `QRBased Sentinel <${config.gmailUser}>`,
+      to: recipient,
+      subject,
+      html,
+      text,
+    });
+    if (!result.accepted?.length) throw new Error("Gmail did not accept the verification message.");
+    return { sent: true, provider: "gmail", id: result.messageId };
+  }
+
+  if (config.apiKey && !config.from) return { sent: false, reason: "email_sender_not_configured" };
+  if (config.gmailUser || config.gmailAppPassword) return { sent: false, reason: "gmail_provider_not_configured" };
+  return { sent: false, reason: "email_provider_not_configured" };
 }
 
 export async function sendVerificationEmail({ email, username, token, appUrl }) {

@@ -81,6 +81,7 @@ export default function Home() {
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [riskAlert, setRiskAlert] = useState<Scan | null>(null);
   const [cameraOn, setCameraOn] = useState(false);
   const [resolveRedirects, setResolveRedirects] = useState(true);
   const [expectedLabel, setExpectedLabel] = useState("");
@@ -182,6 +183,7 @@ export default function Home() {
       if (!response.ok) throw new Error(body.error || "The analysis could not be completed.");
       setResult(body); setPayload(value.trim()); setOnline(true);
       if (body.threatReport?.required) {
+        setRiskAlert(body);
         const queued = body.threatReport.queuedIndicators?.length || 0;
         setMessage(body.threatReport.emailSent
           ? `Security alert emailed and ${queued} indicator${queued === 1 ? "" : "s"} queued for administrator review.`
@@ -570,6 +572,22 @@ export default function Home() {
             </section>
           </div>
         </div>
+      </div>}
+
+      {riskAlert && <div className={`risk-alert-backdrop ${riskAlert.classification.toLowerCase()}`} role="presentation">
+        <section className="risk-alert-modal" role="alertdialog" aria-modal="true" aria-labelledby="risk-alert-title" aria-describedby="risk-alert-description">
+          <div className="risk-alert-icon" aria-hidden="true">!</div>
+          <p className="eyebrow">AUTOMATIC SECURITY REPORT</p>
+          <h2 id="risk-alert-title">{riskAlert.classification} QR code detected</h2>
+          <p id="risk-alert-description">{riskAlert.threatReport?.emailSent
+            ? `This ${riskAlert.classification.toLowerCase()} QR result was automatically reported by email to the DICT/community recipient configured by the administrator under Email Reporting.`
+            : `This ${riskAlert.classification.toLowerCase()} QR result was queued for administrator review, but the alert email could not be delivered. Please notify the administrator to check Email Reporting.`}</p>
+          <div className={`risk-alert-delivery ${riskAlert.threatReport?.emailSent ? "sent" : "failed"}`}>
+            <span aria-hidden="true">{riskAlert.threatReport?.emailSent ? "✓" : "!"}</span>
+            <div><strong>{riskAlert.threatReport?.emailSent ? "Report email sent" : "Email delivery needs attention"}</strong><small>Risk score: {riskAlert.riskScore}/100</small></div>
+          </div>
+          <button className="risk-alert-close" type="button" autoFocus onClick={() => setRiskAlert(null)}>I understand</button>
+        </section>
       </div>}
 
       <nav className="mobile-nav" aria-label="Mobile navigation">{visibleNavItems.map(([key, label]) => <button key={key} className={view === key ? "active" : ""} onClick={() => setView(key)}><span>{key === "dashboard" ? "▦" : key === "scan" ? "⌁" : key === "history" ? "◷" : "◇"}</span>{label.split(" ")[0]}</button>)}</nav>

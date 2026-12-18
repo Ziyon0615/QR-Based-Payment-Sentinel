@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">QRBased Sentinel</string>
+    <string name="choose_qr_image">Choose a QR image</string>
+    <string name="no_image_picker">No image picker is available on this device.</string>
+    <string name="camera_permission_needed">Camera permission is required to scan a QR code. You can enable it in Android Settings.</string>
+    <string name="no_external_app">No application is available to open this link.</string>
+</resources>

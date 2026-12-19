@@ -1,9 +1,8 @@
 import { createServer } from "node:http";
 import { analyzePayload } from "./engine.mjs";
 import { isEmailConfigured } from "./email.mjs";
-import { deliverVerificationEmail, reportRiskyScan } from "./notifications.mjs";
-import { verifyGoogleCredential } from "./google-auth.mjs";
-import { addIoc, authenticateGoogleUser, authenticateUser, createEmailVerificationToken, createSession, deleteIoc, deleteSession, deleteUserAccount, findIocMatches, getAlertSettings, getSessionUser, getStats, getUserForVerificationEmail, listActivity, listIocs, listScans, listUsers, logActivity, registerUser, reviewIoc, saveScan, updateAlertSettings, updateUserStatus, verifyEmailToken } from "./repository.mjs";
+import { deliverPasswordResetEmail, deliverVerificationEmail, reportRiskyScan } from "./notifications.mjs";
+import { addIoc, authenticateUser, createEmailVerificationToken, createPasswordResetToken, createSession, deleteIoc, deleteSession, deleteUserAccount, findIocMatches, getAlertSettings, getSessionUser, getStats, getUserForPasswordReset, getUserForVerificationEmail, listActivity, listIocs, listScans, listUsers, logActivity, registerUser, resetPassword, reviewIoc, saveScan, updateAlertSettings, updateUserStatus, verifyEmailToken } from "./repository.mjs";
 
 const port = Number(process.env.PORT || 8000);
 const allowedOrigins = new Set((process.env.ALLOWED_ORIGINS || "http://localhost:3000,http://127.0.0.1:3000").split(",").map((value) => value.trim()));
@@ -108,17 +107,6 @@ const server = createServer(async (request, response) => {
       await logActivity(user.id, "signed_in");
       return send(request, response, 200, { user }, { "set-cookie": sessionCookie(session.token) });
     }
-    if (request.method === "POST" && url.pathname === "/api/auth/google") {
-      if (!allowLoginAttempt(request)) return send(request, response, 429, { error: "Too many login attempts. Try again in a few minutes." });
-      const input = await readJson(request);
-      const profile = await verifyGoogleCredential(input.credential);
-      const user = await authenticateGoogleUser(profile);
-      if (!user) throw new Error("Google authentication could not create a user session.");
-      clearLoginAttempts(request);
-      const session = await createSession(user.id);
-      await logActivity(user.id, "signed_in", { provider: "google" });
-      return send(request, response, 200, { user }, { "set-cookie": sessionCookie(session.token) });
-    }
     if (request.method === "POST" && url.pathname === "/api/auth/register") {
       if (!allowLoginAttempt(request)) return send(request, response, 429, { error: "Too many registration attempts. Try again in a few minutes." });
       if (!isEmailConfigured()) return send(request, response, 503, { error: "Registration is temporarily unavailable because email verification is not configured. Please contact the administrator." });
@@ -159,6 +147,26 @@ const server = createServer(async (request, response) => {
         }
       }
       return send(request, response, 200, { ok: true, deliveryConfigured: isEmailConfigured(), message: "If that unverified account exists, a new verification email has been requested." });
+    }
+    if (request.method === "POST" && url.pathname === "/api/auth/forgot-password") {
+      if (!allowLoginAttempt(request)) return send(request, response, 429, { error: "Too many password reset requests. Try again in a few minutes." });
+      const input = await readJson(request);
+      const user = await getUserForPasswordReset(input.email);
+      if (user) {
+        const reset = await createPasswordResetToken(user.id);
+        const delivery = await deliverPasswordResetEmail({ user, token: reset.token, appUrl: publicAppUrl(request) });
+        await logActivity(user.id, "password_reset_requested", { emailSent: Boolean(delivery.sent) });
+      }
+      return send(request, response, 200, { ok: true, deliveryConfigured: isEmailConfigured(), message: "If an eligible account uses that email, a reset link has been sent." });
+    }
+    if (request.method === "POST" && url.pathname === "/api/auth/reset-password") {
+      if (!allowLoginAttempt(request)) return send(request, response, 429, { error: "Too many password reset attempts. Try again in a few minutes." });
+      const input = await readJson(request);
+      const user = await resetPassword(input.token, input.password);
+      if (!user) return send(request, response, 400, { error: "This password reset link is invalid or has expired." });
+      clearLoginAttempts(request);
+      await logActivity(user.id, "password_reset_completed");
+      return send(request, response, 200, { ok: true });
     }
     if (request.method === "POST" && url.pathname === "/api/auth/logout") {
       const token = cookieValue(request, "qr_sentinel_session");
@@ -264,7 +272,7 @@ const server = createServer(async (request, response) => {
     const message = error?.message || "Unexpected server error";
     const status = /already registered/i.test(message)
       ? 409
-      : /required|limit|JSON|Payload|Username|Password|Gmail|Google|email|credential|authentication|verification|expired|account is|deactivated|archived|account status|Administrator accounts/i.test(message)
+      : /required|limit|JSON|Payload|Username|Password|Gmail|email|credential|authentication|verification|expired|account is|deactivated|archived|account status|Administrator accounts/i.test(message)
         ? 400
         : 500;
     return send(request, response, status, { error: message });

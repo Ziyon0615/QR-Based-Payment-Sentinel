@@ -88,6 +88,18 @@ export async function sendVerificationEmail({ email, username, token, appUrl }) 
   });
 }
 
+export async function sendPasswordResetEmail({ email, username, token, appUrl }) {
+  const resetUrl = `${String(appUrl).replace(/\/$/, "")}/?reset=${encodeURIComponent(token)}`;
+  const safeName = escapeHtml(username || email);
+  const safeUrl = escapeHtml(resetUrl);
+  return sendEmail({
+    to: email,
+    subject: "Reset your QRBased Sentinel password",
+    text: `Hello ${username || email}, reset your password by opening this link within 30 minutes: ${resetUrl}`,
+    html: `<div style="font-family:Arial,sans-serif;line-height:1.6;color:#173b32"><h2>Reset your QRBased Sentinel password</h2><p>Hello ${safeName},</p><p>We received a request to reset your password.</p><p><a href="${safeUrl}" style="display:inline-block;padding:12px 18px;border-radius:8px;background:#16775d;color:white;text-decoration:none;font-weight:700">Choose a new password</a></p><p>This link expires in 30 minutes and can only be used once. If you did not request it, you can ignore this message.</p></div>`,
+  });
+}
+
 export async function sendThreatAlertEmail({ to, scan, user, queuedIndicators }) {
   const classification = String(scan.classification || "Risky");
   const urls = scan.observables?.urls || [];

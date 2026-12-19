@@ -1,12 +1,11 @@
 import { analyzePayload } from "../../../backend/engine.mjs";
 import { isEmailConfigured } from "../../../backend/email.mjs";
-import { deliverVerificationEmail, reportRiskyScan } from "../../../backend/notifications.mjs";
-import { verifyGoogleCredential } from "../../../backend/google-auth.mjs";
+import { deliverPasswordResetEmail, deliverVerificationEmail, reportRiskyScan } from "../../../backend/notifications.mjs";
 import {
   addIoc,
-  authenticateGoogleUser,
   authenticateUser,
   createEmailVerificationToken,
+  createPasswordResetToken,
   createSession,
   deleteIoc,
   deleteSession,
@@ -15,6 +14,7 @@ import {
   getAlertSettings,
   getSessionUser,
   getStats,
+  getUserForPasswordReset,
   getUserForVerificationEmail,
   listActivity,
   listIocs,
@@ -22,6 +22,7 @@ import {
   listUsers,
   logActivity,
   registerUser,
+  resetPassword,
   reviewIoc,
   saveScan,
   updateAlertSettings,
@@ -107,17 +108,6 @@ async function handle(request: Request) {
       await logActivity(user.id, "signed_in");
       return json(200, { user }, { "set-cookie": sessionCookie(session.token) });
     }
-    if (request.method === "POST" && url.pathname === "/api/auth/google") {
-      if (!allowLoginAttempt(request)) return json(429, { error: "Too many login attempts. Try again in a few minutes." });
-      const input = await readJson(request);
-      const profile = await verifyGoogleCredential(input.credential);
-      const user = await authenticateGoogleUser(profile);
-      if (!user) throw new Error("Google authentication could not create a user session.");
-      loginAttempts.delete(clientAddress(request));
-      const session = await createSession(user.id);
-      await logActivity(user.id, "signed_in", { provider: "google" });
-      return json(200, { user }, { "set-cookie": sessionCookie(session.token) });
-    }
     if (request.method === "POST" && url.pathname === "/api/auth/register") {
       if (!allowLoginAttempt(request)) return json(429, { error: "Too many registration attempts. Try again in a few minutes." });
       if (!isEmailConfigured()) return json(503, { error: "Registration is temporarily unavailable because email verification is not configured. Please contact the administrator." });
@@ -158,6 +148,26 @@ async function handle(request: Request) {
         }
       }
       return json(200, { ok: true, deliveryConfigured: isEmailConfigured(), message: "If that unverified account exists, a new verification email has been requested." });
+    }
+    if (request.method === "POST" && url.pathname === "/api/auth/forgot-password") {
+      if (!allowLoginAttempt(request)) return json(429, { error: "Too many password reset requests. Try again in a few minutes." });
+      const input = await readJson(request);
+      const user = await getUserForPasswordReset(input.email);
+      if (user) {
+        const reset = await createPasswordResetToken(user.id);
+        const delivery = await deliverPasswordResetEmail({ user, token: reset.token, appUrl: publicAppUrl(request) });
+        await logActivity(user.id, "password_reset_requested", { emailSent: Boolean(delivery.sent) });
+      }
+      return json(200, { ok: true, deliveryConfigured: isEmailConfigured(), message: "If an eligible account uses that email, a reset link has been sent." });
+    }
+    if (request.method === "POST" && url.pathname === "/api/auth/reset-password") {
+      if (!allowLoginAttempt(request)) return json(429, { error: "Too many password reset attempts. Try again in a few minutes." });
+      const input = await readJson(request);
+      const user = await resetPassword(input.token, input.password);
+      if (!user) return json(400, { error: "This password reset link is invalid or has expired." });
+      loginAttempts.delete(clientAddress(request));
+      await logActivity(user.id, "password_reset_completed");
+      return json(200, { ok: true });
     }
     if (request.method === "POST" && url.pathname === "/api/auth/logout") {
       const token = cookieValue(request, "qr_sentinel_session");
@@ -268,7 +278,7 @@ async function handle(request: Request) {
     const message = error instanceof Error ? error.message : "Unexpected server error";
     const status = /already registered|duplicate key/i.test(message)
       ? 409
-      : /required|limit|JSON|Payload|Username|Password|Gmail|Google|email|credential|authentication|verification|expired|account is|deactivated|archived|account status|Administrator accounts/i.test(message)
+      : /required|limit|JSON|Payload|Username|Password|Gmail|email|credential|authentication|verification|expired|account is|deactivated|archived|account status|Administrator accounts/i.test(message)
         ? 400
         : 500;
     return json(status, { error: message });

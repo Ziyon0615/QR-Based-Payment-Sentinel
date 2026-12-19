@@ -53,6 +53,73 @@ test("rejects registration and removes the pending account when verification del
   assert.equal(retry.status, 503, "the failed account should be removed so the same email can retry");
 });
 
+test("supports a single-use password reset link", async (context) => {
+  const api = await startApi();
+  context.after(async () => {
+    api.child.kill();
+    await new Promise((resolve) => api.child.once("exit", resolve));
+    await rm(api.directory, { recursive: true, force: true });
+  });
+
+  const registration = await fetch(`${api.baseUrl}/api/auth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "reset-user@example.com", password: "old-password-123" }),
+  });
+  assert.equal(registration.status, 202);
+
+  let messages = (await readFile(api.emailCapturePath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const verificationUrl = messages.find((message) => message.to === "reset-user@example.com")?.text.match(/https?:\/\/\S+/)?.[0];
+  assert.ok(verificationUrl);
+  const verification = await fetch(`${api.baseUrl}/api/auth/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: new URL(verificationUrl).searchParams.get("verify") }),
+  });
+  assert.equal(verification.status, 200);
+
+  const requestReset = await fetch(`${api.baseUrl}/api/auth/forgot-password`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "RESET-USER@example.com" }),
+  });
+  assert.equal(requestReset.status, 200);
+
+  messages = (await readFile(api.emailCapturePath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const resetUrl = messages.findLast((message) => message.to === "reset-user@example.com")?.text.match(/https?:\/\/\S+/)?.[0];
+  assert.ok(resetUrl);
+  const resetToken = new URL(resetUrl).searchParams.get("reset");
+  assert.ok(resetToken);
+
+  const reset = await fetch(`${api.baseUrl}/api/auth/reset-password`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: resetToken, password: "new-password-456" }),
+  });
+  assert.equal(reset.status, 200);
+
+  const reused = await fetch(`${api.baseUrl}/api/auth/reset-password`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: resetToken, password: "another-password-789" }),
+  });
+  assert.equal(reused.status, 400);
+
+  const oldLogin = await fetch(`${api.baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "reset-user@example.com", password: "old-password-123" }),
+  });
+  assert.equal(oldLogin.status, 401);
+
+  const newLogin = await fetch(`${api.baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "reset-user@example.com", password: "new-password-456" }),
+  });
+  assert.equal(newLogin.status, 200);
+});
+
 test("protects application data and supports login, registration, and logout", async (context) => {
   const api = await startApi();
   context.after(async () => {

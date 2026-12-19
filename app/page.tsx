@@ -1,29 +1,13 @@
 "use client";
 
 import { ChangeEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import Script from "next/script";
 import jsQR from "jsqr";
 import { countVisibleQrCodes } from "./qr-pattern";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL
   ?? (process.env.NODE_ENV === "development" ? "http://localhost:8000" : "");
-const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "";
-
-type GoogleCredentialResponse = { credential?: string };
-type GoogleIdentity = {
-  accounts: {
-    id: {
-      initialize(input: { client_id: string; callback: (response: GoogleCredentialResponse) => void }): void;
-      renderButton(parent: HTMLElement, options: Record<string, string | number>): void;
-    };
-  };
-};
-
-declare global {
-  interface Window { google?: GoogleIdentity }
-}
-
 type Classification = "Safe" | "Suspicious" | "Malicious";
+type AuthMode = "login" | "register" | "forgot" | "reset";
 type Indicator = { id: string; category: string; severity: string; score: number; title: string; detail: string; evidence: string };
 type Scan = {
   id: string; createdAt: string; payloadPreview: string; payloadType: string;
@@ -65,8 +49,9 @@ export default function Home() {
   const [view, setView] = useState<(typeof navItems)[number][0]>("dashboard");
   const [authStatus, setAuthStatus] = useState<"loading" | "guest" | "authenticated">("loading");
   const [user, setUser] = useState<User | null>(null);
-  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authMode, setAuthMode] = useState<AuthMode>("login");
   const [authForm, setAuthForm] = useState({ username: "", email: "", password: "", confirmPassword: "" });
+  const [passwordResetToken, setPasswordResetToken] = useState("");
   const [authMessage, setAuthMessage] = useState("");
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
@@ -129,6 +114,13 @@ export default function Home() {
     const timer = window.setTimeout(() => {
       void (async () => {
         const verificationToken = new URLSearchParams(window.location.search).get("verify");
+        const resetToken = new URLSearchParams(window.location.search).get("reset");
+        if (resetToken) {
+          setPasswordResetToken(resetToken);
+          setAuthMode("reset");
+          setAuthStatus("guest");
+          return;
+        }
         if (verificationToken) {
           try {
             const response = await apiFetch("/api/auth/verify", {
@@ -461,6 +453,43 @@ export default function Home() {
     finally { setAuthBusy(false); }
   }
 
+  async function requestPasswordReset(event: FormEvent) {
+    event.preventDefault();
+    const email = authForm.email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setAuthMessage("Enter your registered email address."); return; }
+    setAuthBusy(true); setAuthMessage("");
+    try {
+      const response = await apiFetch("/api/auth/forgot-password", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "Password reset could not be requested.");
+      setAuthMessage(body.deliveryConfigured
+        ? "If an eligible account uses that email, a password reset link has been sent."
+        : "The request was accepted, but email delivery is not configured. Contact the administrator.");
+    } catch (error) { setAuthMessage(error instanceof Error ? error.message : "Password reset could not be requested."); }
+    finally { setAuthBusy(false); }
+  }
+
+  async function submitPasswordReset(event: FormEvent) {
+    event.preventDefault(); setAuthMessage("");
+    if (authForm.password !== authForm.confirmPassword) { setAuthMessage("Passwords do not match."); return; }
+    setAuthBusy(true);
+    try {
+      const response = await apiFetch("/api/auth/reset-password", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: passwordResetToken, password: authForm.password }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "Password could not be reset.");
+      window.history.replaceState({}, "", window.location.pathname);
+      setPasswordResetToken(""); setAuthMode("login");
+      setAuthForm({ username: "", email: "", password: "", confirmPassword: "" });
+      setAuthMessage("Password updated. You can now sign in with your new password.");
+    } catch (error) { setAuthMessage(error instanceof Error ? error.message : "Password could not be reset."); }
+    finally { setAuthBusy(false); }
+  }
+
   async function resendVerification() {
     const email = pendingVerificationEmail || authForm.email.trim();
     if (!email) { setAuthMessage("Enter your registered email address first."); return; }
@@ -479,28 +508,13 @@ export default function Home() {
     finally { setAuthBusy(false); }
   }
 
-  async function submitGoogleAuthentication(credential: string) {
-    setAuthMessage(""); setAuthBusy(true);
-    try {
-      const response = await apiFetch("/api/auth/google", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ credential }),
-      });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.error || "Google authentication failed.");
-      setUser(body.user); setAuthStatus("authenticated"); setView("dashboard");
-      setAuthForm({ username: "", email: "", password: "", confirmPassword: "" });
-    } catch (error) { setAuthMessage(error instanceof Error ? error.message : "Google authentication failed."); }
-    finally { setAuthBusy(false); }
-  }
-
   async function logout() {
     await apiFetch("/api/auth/logout", { method: "POST" });
     stopCamera(); setUser(null); setAuthStatus("guest"); setHistory([]); setStats(emptyStats); setIocs([]); setUsers([]); setActivity([]); setSelectedUserId(null); setResult(null); setIocMessage("");
   }
 
   if (authStatus === "loading") return <AuthLoading />;
-  if (authStatus === "guest") return <AuthScreen mode={authMode} form={authForm} message={authMessage} pendingVerificationEmail={pendingVerificationEmail} busy={authBusy} onModeChange={(mode) => { setAuthMode(mode); setAuthMessage(""); }} onFormChange={setAuthForm} onSubmit={submitAuthentication} onResendVerification={resendVerification} onGoogleCredential={submitGoogleAuthentication} onGoogleError={setAuthMessage} />;
+  if (authStatus === "guest") return <AuthScreen mode={authMode} form={authForm} message={authMessage} pendingVerificationEmail={pendingVerificationEmail} busy={authBusy} onModeChange={(mode) => { setAuthMode(mode); setAuthMessage(""); }} onFormChange={setAuthForm} onSubmit={authMode === "forgot" ? requestPasswordReset : authMode === "reset" ? submitPasswordReset : submitAuthentication} onResendVerification={resendVerification} />;
   const visibleNavItems = navItems;
   const activeIocs = iocs.filter((ioc) => Boolean(ioc.active));
   const pendingIocs = iocs.filter((ioc) => !ioc.active);
@@ -813,56 +827,20 @@ function PasswordField({ label, value, autoComplete, placeholder, onChange }: {
   return <label>{label}<span className="password-field"><input type={visible ? "text" : "password"} autoComplete={autoComplete} required minLength={8} maxLength={128} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} /><button type="button" className="password-toggle" onClick={() => setVisible((current) => !current)} aria-label={`${visible ? "Hide" : "Show"} ${label.toLowerCase()}`} aria-pressed={visible}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" /><circle cx="12" cy="12" r="2.75" />{visible && <path d="m4 4 16 16" />}</svg></button></span></label>;
 }
 
-function GoogleSignInButton({ disabled, onCredential, onError }: {
-  disabled: boolean;
-  onCredential: (credential: string) => void;
-  onError: (message: string) => void;
-}) {
-  const buttonRef = useRef<HTMLDivElement>(null);
-  const onCredentialRef = useRef(onCredential);
-  const onErrorRef = useRef(onError);
-  const [scriptReady, setScriptReady] = useState(false);
-
-  useEffect(() => { onCredentialRef.current = onCredential; }, [onCredential]);
-  useEffect(() => { onErrorRef.current = onError; }, [onError]);
-  useEffect(() => {
-    const google = window.google;
-    const container = buttonRef.current;
-    if (!scriptReady || !google || !container || !GOOGLE_CLIENT_ID) return;
-    container.replaceChildren();
-    google.accounts.id.initialize({
-      client_id: GOOGLE_CLIENT_ID,
-      callback: (response) => response.credential
-        ? onCredentialRef.current(response.credential)
-        : onErrorRef.current("Google did not return a sign-in credential."),
-    });
-    const buttonWidth = Math.max(220, Math.min(320, container.parentElement?.clientWidth || 320));
-    google.accounts.id.renderButton(container, {
-      type: "standard", theme: "outline", size: "large", shape: "rectangular",
-      text: "continue_with", logo_alignment: "left", width: buttonWidth,
-    });
-  }, [scriptReady]);
-
-  if (!GOOGLE_CLIENT_ID) return null;
-  return <>
-    <Script src="https://accounts.google.com/gsi/client" strategy="afterInteractive" onLoad={() => setScriptReady(true)} onReady={() => setScriptReady(true)} onError={() => onError("Google Sign-In could not be loaded.")} />
-    <div className={`google-signin${disabled ? " disabled" : ""}`} aria-disabled={disabled}><div ref={buttonRef} /></div>
-  </>;
-}
-
-function AuthScreen({ mode, form, message, pendingVerificationEmail, busy, onModeChange, onFormChange, onSubmit, onResendVerification, onGoogleCredential, onGoogleError }: {
-  mode: "login" | "register";
+function AuthScreen({ mode, form, message, pendingVerificationEmail, busy, onModeChange, onFormChange, onSubmit, onResendVerification }: {
+  mode: AuthMode;
   form: { username: string; email: string; password: string; confirmPassword: string };
   message: string;
   pendingVerificationEmail: string;
   busy: boolean;
-  onModeChange: (mode: "login" | "register") => void;
+  onModeChange: (mode: AuthMode) => void;
   onFormChange: (form: { username: string; email: string; password: string; confirmPassword: string }) => void;
   onSubmit: (event: FormEvent) => void;
   onResendVerification: () => void;
-  onGoogleCredential: (credential: string) => void;
-  onGoogleError: (message: string) => void;
 }) {
+  const heading = mode === "login" ? "Sign in to continue" : mode === "register" ? "Set up your access" : mode === "forgot" ? "Reset your password" : "Choose a new password";
+  const description = mode === "login" ? "Use your email or username and password." : mode === "register" ? "Create an account with your email address." : mode === "forgot" ? "Enter your account email and we’ll send you a secure reset link." : "Enter a new password for your account.";
+
   return <main className="auth-shell"><section className="auth-card">
     <div className="auth-intro">
       <div className="auth-brand"><span className="brand-mark"><span>Q</span></span><span><strong>QRBased</strong><small>Sentinel</small></span></div>
@@ -871,16 +849,16 @@ function AuthScreen({ mode, form, message, pendingVerificationEmail, busy, onMod
       <div className="auth-features"><span>◆ Explainable risk scoring</span><span>◆ QR image and camera scanning</span><span>◆ Local threat-intelligence matching</span></div>
     </div>
     <form className="auth-form" onSubmit={onSubmit}>
-      <div className="auth-tabs"><button type="button" className={mode === "login" ? "active" : ""} onClick={() => onModeChange("login")}>Sign in</button><button type="button" className={mode === "register" ? "active" : ""} onClick={() => onModeChange("register")}>Register</button></div>
-      <div><p className="eyebrow">{mode === "login" ? "WELCOME BACK" : "CREATE AN ACCOUNT"}</p><h2>{mode === "login" ? "Sign in to continue" : "Set up your access"}</h2><p>{mode === "login" ? "Use your email or username and password, or continue with Google." : "Create an account with your email or continue with Google."}</p></div>
-      <label>{mode === "login" ? "Email or username" : "Email address"}<input type={mode === "login" ? "text" : "email"} autoComplete={mode === "login" ? "username" : "email"} required maxLength={254} value={form.email} onChange={(event) => onFormChange({ ...form, email: event.target.value })} placeholder={mode === "login" ? "Email or username" : "you@example.com"} /></label>
-      <PasswordField key={`password-${mode}`} label="Password" autoComplete={mode === "login" ? "current-password" : "new-password"} value={form.password} onChange={(password) => onFormChange({ ...form, password })} placeholder="Enter password" />
-      {mode === "register" && <PasswordField label="Confirm password" autoComplete="new-password" value={form.confirmPassword} onChange={(confirmPassword) => onFormChange({ ...form, confirmPassword })} placeholder="Repeat password" />}
-      <button className="analyze-button" disabled={busy}>{busy ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}<span>→</span></button>
-      {GOOGLE_CLIENT_ID && <div className="auth-divider"><span>or</span></div>}
-      <GoogleSignInButton disabled={busy} onCredential={onGoogleCredential} onError={onGoogleError} />
+      {mode !== "reset" && <div className="auth-tabs"><button type="button" className={mode === "login" ? "active" : ""} onClick={() => onModeChange("login")}>Sign in</button><button type="button" className={mode === "register" ? "active" : ""} onClick={() => onModeChange("register")}>Register</button></div>}
+      <div><p className="eyebrow">{mode === "login" ? "WELCOME BACK" : mode === "register" ? "CREATE AN ACCOUNT" : "ACCOUNT RECOVERY"}</p><h2>{heading}</h2><p>{description}</p></div>
+      {mode !== "reset" && <label>{mode === "login" ? "Email or username" : "Email address"}<input type={mode === "login" ? "text" : "email"} autoComplete={mode === "login" ? "username" : "email"} required maxLength={254} value={form.email} onChange={(event) => onFormChange({ ...form, email: event.target.value })} placeholder={mode === "login" ? "Email or username" : "you@example.com"} /></label>}
+      {(mode === "login" || mode === "register" || mode === "reset") && <PasswordField key={`password-${mode}`} label={mode === "reset" ? "New password" : "Password"} autoComplete={mode === "login" ? "current-password" : "new-password"} value={form.password} onChange={(password) => onFormChange({ ...form, password })} placeholder={mode === "reset" ? "Enter new password" : "Enter password"} />}
+      {(mode === "register" || mode === "reset") && <PasswordField label="Confirm password" autoComplete="new-password" value={form.confirmPassword} onChange={(confirmPassword) => onFormChange({ ...form, confirmPassword })} placeholder="Repeat password" />}
+      {mode === "login" && <button type="button" className="forgot-password" onClick={() => onModeChange("forgot")}>Forgot password?</button>}
+      <button className="analyze-button" disabled={busy}>{busy ? "Please wait…" : mode === "login" ? "Sign in" : mode === "register" ? "Create account" : mode === "forgot" ? "Send reset link" : "Update password"}<span>→</span></button>
       {message && <p className="form-message" role="alert">{message}</p>}
       {mode === "login" && pendingVerificationEmail && <button className="resend-verification" type="button" disabled={busy} onClick={onResendVerification}>Resend verification email</button>}
+      {(mode === "forgot" || mode === "reset") && <button className="back-to-signin" type="button" disabled={busy} onClick={() => onModeChange("login")}>Back to sign in</button>}
     </form>
   </section></main>;
 }

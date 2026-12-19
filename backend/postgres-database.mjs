@@ -155,56 +155,67 @@ export async function verifyEmailToken(token) {
   }
 }
 
+export async function getUserForPasswordReset(emailInput) {
+  const email = String(emailInput || "").trim().toLowerCase();
+  const result = await pool.query("SELECT * FROM users WHERE lower(email) = lower($1) AND email_verified_at IS NOT NULL AND account_status = 'active' LIMIT 1", [email]);
+  return publicUser(result.rows[0]);
+}
+
+export async function createPasswordResetToken(userId) {
+  await pool.query("DELETE FROM password_reset_tokens WHERE user_id = $1 OR expires_at <= NOW()", [userId]);
+  const token = randomBytes(32).toString("hex");
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const createdAt = new Date();
+  const expiresAt = new Date(createdAt.getTime() + 30 * 60 * 1000);
+  await pool.query(
+    "INSERT INTO password_reset_tokens (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+    [tokenHash, userId, createdAt, expiresAt],
+  );
+  return { token, expiresAt };
+}
+
+export async function resetPassword(token, passwordInput) {
+  const password = String(passwordInput || "");
+  if (password.length < 8 || password.length > 128) throw new Error("Password must be between 8 and 128 characters.");
+  const tokenHash = createHash("sha256").update(String(token || "")).digest("hex");
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(`
+      SELECT users.* FROM password_reset_tokens
+      JOIN users ON users.id = password_reset_tokens.user_id
+      WHERE password_reset_tokens.token_hash = $1 AND password_reset_tokens.expires_at > NOW()
+        AND users.account_status = 'active'
+      LIMIT 1 FOR UPDATE OF password_reset_tokens
+    `, [tokenHash]);
+    const row = result.rows[0];
+    if (!row) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    const salt = randomBytes(16).toString("hex");
+    await client.query("UPDATE users SET password_hash = $1, password_salt = $2 WHERE id = $3", [passwordHash(password, salt), salt, row.id]);
+    await client.query("DELETE FROM password_reset_tokens WHERE user_id = $1", [row.id]);
+    await client.query("DELETE FROM sessions WHERE user_id = $1", [row.id]);
+    await client.query("COMMIT");
+    return publicUser(row);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function availableUsername(client, email) {
   let base = email.split("@", 1)[0].replace(/[^a-zA-Z0-9_.-]/g, "").slice(0, 24);
-  if (!/[a-zA-Z]/.test(base)) base = "googleuser";
+  if (!/[a-zA-Z]/.test(base)) base = "sentineluser";
   if (base.length < 3) base = `${base}user`.slice(0, 24);
   let candidate = base;
   for (let suffix = 1; ; suffix += 1) {
     const existing = await client.query("SELECT id FROM users WHERE lower(username) = lower($1) LIMIT 1", [candidate]);
     if (!existing.rowCount) return candidate;
     candidate = `${base.slice(0, 27)}_${suffix}`.slice(0, 32);
-  }
-}
-
-export async function authenticateGoogleUser(profile) {
-  const subject = String(profile?.subject || "").trim();
-  const email = String(profile?.email || "").trim().toLowerCase();
-  if (!subject || !profile?.emailVerified) throw new Error("A verified Google account is required.");
-  if (!email || email.length > 254) throw new Error("Google did not provide a valid email address.");
-
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const googleResult = await client.query("SELECT * FROM users WHERE google_subject = $1 LIMIT 1 FOR UPDATE", [subject]);
-    if (googleResult.rows[0]) {
-      if ((googleResult.rows[0].account_status || "active") !== "active") throw new Error(`This account is ${googleResult.rows[0].account_status}. Contact an administrator.`);
-      await client.query("COMMIT");
-      return publicUser(googleResult.rows[0]);
-    }
-
-    const emailResult = await client.query("SELECT * FROM users WHERE lower(email) = lower($1) LIMIT 1 FOR UPDATE", [email]);
-    const emailUser = emailResult.rows[0];
-    if (emailUser) {
-      throw new Error(emailUser.google_subject
-        ? "This email address is already linked to another Google account."
-        : "An account already uses this email. Sign in with its email and password.");
-    }
-
-    const username = await availableUsername(client, email);
-    const salt = randomBytes(16).toString("hex");
-    const user = { id: randomUUID(), username, email, role: "user", createdAt: new Date().toISOString() };
-    const inserted = await client.query(
-      "INSERT INTO users (id, username, email, google_subject, password_hash, password_salt, role, email_verified_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *",
-      [user.id, user.username, user.email, subject, passwordHash(randomBytes(32).toString("hex"), salt), salt, user.role, user.createdAt, user.createdAt],
-    );
-    await client.query("COMMIT");
-    return publicUser(inserted.rows[0]);
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
   }
 }
 

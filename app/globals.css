@@ -64,11 +64,6 @@ button, label { -webkit-tap-highlight-color: transparent; }
 .auth-tabs button.active { color: var(--green-deep); background: var(--paper); box-shadow: var(--raised-sm); }
 .auth-form h2 { margin-bottom: 8px; font-size: 28px; letter-spacing: -1px; }
 .auth-form > div:nth-child(2) > p:last-child { margin-bottom: 27px; color: var(--muted); font-size: 11px; line-height: 1.5; }
-.google-signin { min-height: 44px; display: grid; place-items: center; margin-bottom: 14px; overflow: hidden; }
-.google-signin.disabled { opacity: .58; pointer-events: none; }
-.auth-divider { display: flex; align-items: center; gap: 11px; margin: 0 0 16px; color: var(--muted); font-size: 8px; font-weight: 800; letter-spacing: .7px; text-transform: uppercase; }
-.auth-divider::before, .auth-divider::after { content: ""; flex: 1; height: 1px; background: rgba(119,139,130,.22); box-shadow: 0 1px 0 rgba(255,255,255,.7); }
-.auth-divider span { white-space: nowrap; }
 .auth-form label { display: grid; gap: 8px; margin-bottom: 16px; color: var(--muted); font-size: 9px; font-weight: 850; }
 .auth-form input { width: 100%; height: 48px; padding: 0 14px; color: var(--ink); }
 .password-field { position: relative; display: block; }
@@ -92,6 +87,10 @@ button, label { -webkit-tap-highlight-color: transparent; }
 .password-toggle:focus-visible { outline: 3px solid rgba(41,169,130,.2); color: var(--green-deep); }
 .password-toggle svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .password-toggle[aria-pressed="true"] { color: var(--green); background: rgba(41,169,130,.1); }
+.forgot-password { align-self: flex-end; margin: -6px 0 15px; padding: 2px 0; border: 0; background: transparent; color: var(--green); font-size: 10px; font-weight: 850; cursor: pointer; }
+.forgot-password:hover, .forgot-password:focus-visible { color: var(--green-deep); text-decoration: underline; }
+.back-to-signin { align-self: center; margin-top: 12px; padding: 4px; border: 0; background: transparent; color: var(--green); font-size: 10px; font-weight: 850; cursor: pointer; }
+.back-to-signin:hover, .back-to-signin:focus-visible { color: var(--green-deep); text-decoration: underline; }
 .auth-loading { display: grid; justify-items: center; gap: 10px; color: var(--muted); }
 .auth-loading strong { color: var(--ink); font-size: 16px; }
 .auth-loading small { font-size: 10px; }

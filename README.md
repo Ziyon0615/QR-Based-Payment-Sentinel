@@ -13,23 +13,9 @@ Requirements: Node.js 22.13 or newer.
 
 Without `DATABASE_URL`, the SQLite database is created automatically at `data/qr-sentinel.db`. The `data/` directory is excluded from version control.
 
-## Google Sign-In setup
+## Email verification, password recovery, and risky-QR alerts
 
-1. In Google Cloud Console, create or select a project and configure its OAuth consent screen.
-2. Create an OAuth 2.0 Client ID with the **Web application** type.
-3. Add `http://localhost:3000` under **Authorized JavaScript origins**. Add the production site origin as well when deploying.
-4. Put the client ID in `.env.local` for both variables below. A client secret is not required for this Google Identity Services ID-token flow.
-
-   ```env
-   NEXT_PUBLIC_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
-   GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
-   ```
-
-The browser receives a signed Google credential, and the server verifies its signature, audience, expiry, and verified email before creating a QR Sentinel session. Existing password accounts are not automatically merged by email; users should sign in using the method originally associated with the account.
-
-## Email verification and risky-QR alerts
-
-Password registrations require a one-time email verification link before the account can sign in. Suspicious and malicious scans also queue observed URLs, domains, and IP addresses for administrator review and email the configured test/DICT recipient. Queued indicators remain inactive until an administrator approves them in **Threat intelligence**.
+Password registrations require a one-time email verification link before the account can sign in. Verified users can request a single-use password reset link that expires after 30 minutes. Suspicious and malicious scans also queue observed URLs, domains, and IP addresses for administrator review and email the configured test/DICT recipient. Queued indicators remain inactive until an administrator approves them in **Threat intelligence**.
 
 Email delivery supports Resend's HTTPS API or Gmail SMTP. For Resend, add these values to `.env.local` for local testing and to the deployment environment for production:
 
@@ -99,7 +85,7 @@ The application does not authorize or process payments, collect credentials, or 
 
 The Next.js deployment serves both the frontend and `/api/*` routes. Set the pooled Neon connection string as the Production `DATABASE_URL` secret in Vercel. Keep `NEXT_PUBLIC_API_URL` unset so browser requests remain same-origin and session cookies work reliably.
 
-The versioned schema is in `db/migrations/`. Apply the migration files in numeric order, including `004_email_verification_and_alerts.sql` and `005_user_lifecycle.sql` for an existing database. Use a direct Neon connection for migrations; the running Vercel app should use Neon's pooled connection string. Set the Google and email variables in the Vercel Production environment and add the production site origin in Google Cloud Console.
+The versioned schema is in `db/migrations/`. Apply the migration files in numeric order, including `004_email_verification_and_alerts.sql`, `005_user_lifecycle.sql`, and `006_password_reset.sql` for an existing database. Use a direct Neon connection for migrations; the running Vercel app should use Neon's pooled connection string. Set the email variables in the Vercel Production environment.
 
 ## Validation
 

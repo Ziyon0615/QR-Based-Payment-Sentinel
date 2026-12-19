@@ -9,10 +9,12 @@ async function call(method, ...args) {
 
 export const registerUser = (input) => call("registerUser", input);
 export const authenticateUser = (username, password) => call("authenticateUser", username, password);
-export const authenticateGoogleUser = (profile) => call("authenticateGoogleUser", profile);
 export const createEmailVerificationToken = (userId) => call("createEmailVerificationToken", userId);
 export const getUserForVerificationEmail = (email) => call("getUserForVerificationEmail", email);
 export const verifyEmailToken = (token) => call("verifyEmailToken", token);
+export const getUserForPasswordReset = (email) => call("getUserForPasswordReset", email);
+export const createPasswordResetToken = (userId) => call("createPasswordResetToken", userId);
+export const resetPassword = (token, password) => call("resetPassword", token, password);
 export const createSession = (userId) => call("createSession", userId);
 export const getSessionUser = (token) => call("getSessionUser", token);
 export const deleteSession = (token) => call("deleteSession", token);

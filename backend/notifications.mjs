@@ -1,4 +1,4 @@
-import { sendThreatAlertEmail, sendVerificationEmail } from "./email.mjs";
+import { sendPasswordResetEmail, sendThreatAlertEmail, sendVerificationEmail } from "./email.mjs";
 
 export async function deliverVerificationEmail({ user, token, appUrl }) {
   try {
@@ -10,6 +10,20 @@ export async function deliverVerificationEmail({ user, token, appUrl }) {
     });
   } catch (error) {
     console.error("Verification email failed:", error?.message || error);
+    return { sent: false, reason: "provider_error" };
+  }
+}
+
+export async function deliverPasswordResetEmail({ user, token, appUrl }) {
+  try {
+    return await sendPasswordResetEmail({
+      email: user.email,
+      username: user.username,
+      token,
+      appUrl,
+    });
+  } catch (error) {
+    console.error("Password reset email failed:", error?.message || error);
     return { sent: false, reason: "provider_error" };
   }
 }

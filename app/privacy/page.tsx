@@ -17,26 +17,26 @@ export default function PrivacyPolicyPage() {
 
         <p className="eyebrow">PRIVACY &amp; DATA PROTECTION</p>
         <h1>Privacy Policy</h1>
-        <p className="policy-updated">Last updated: December 15, 2026</p>
+        <p className="policy-updated">Last updated: December 19, 2026</p>
 
         <p>QRBased Sentinel is a QR-payment security research application. This policy explains what information the service processes and why.</p>
 
         <h2>Information we collect</h2>
-        <p>When you create an account, we store your email address, an internal username, and a securely hashed password. If you continue with Google, we receive your Google account identifier, email address, name, and profile picture from Google. We never receive your Google password.</p>
+        <p>When you create an account, we store your email address, an internal username, and a securely hashed password.</p>
         <p>When you analyze a QR code or payment link, we process the submitted payload and may retain scan history, risk results, and technical security signals associated with your account.</p>
 
         <h2>How we use information</h2>
         <p>We use this information to authenticate you, verify email ownership, provide QR risk analysis, maintain scan history, protect the service from abuse, and improve the reliability of security detections.</p>
 
         <h2>Sharing and selling</h2>
-        <p>We do not sell personal information. Information is shared only with infrastructure, authentication, and email-delivery providers needed to operate the service, or when required by law.</p>
+        <p>We do not sell personal information. Information is shared only with infrastructure and email-delivery providers needed to operate the service, or when required by law.</p>
         <p>When a scan is classified as suspicious or malicious, its observed URLs, domains, risk reasons, scan identifier, and reporting account may be emailed to the security-report recipient configured by an administrator. During testing this may be the project owner; a future deployment may use an authorized DICT reporting address. Detected indicators remain pending in the application database until an administrator reviews them.</p>
 
         <h2>Security and retention</h2>
         <p>We use access controls, encrypted connections, and password hashing to protect stored information. We retain account and scan data only while it is needed to operate and secure the service.</p>
 
         <h2>Your choices</h2>
-        <p>You may use email and password instead of Google sign-in. You may also revoke this app&apos;s Google access from your Google Account. To request access to or deletion of your account data, use the support contact shown on the Google consent screen.</p>
+        <p>To request access to or deletion of your account data, contact the QRBased Sentinel administrator.</p>
 
         <h2>Changes to this policy</h2>
         <p>We may update this policy as the service changes. The updated date above will identify the latest version.</p>
